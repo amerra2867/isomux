@@ -1162,21 +1162,29 @@ describe("verification", () => {
 });
 
 describe("retention and names", () => {
-  test("folder copies and older tar.gz copies count together, oldest first", async () => {
+  test("folder copies count against retention; older tar.gz copies are kept", async () => {
     const f = fixture();
     legacyArchive(f, "isomux-2026-08-10.tar.gz", BASE - 3 * DAY_MS);
     legacyArchive(f, "isomux-2026-08-11.tar.gz", BASE - 2 * DAY_MS);
     const cfg = { ...config(f), retention: 2 };
     const now = clock();
     const a = await runBackupOnceForTest(cfg, deps({ now }));
-    expect(copies(f.backupDir)).toEqual(["isomux-2026-08-11.tar.gz", a]);
+    // An archive retires via bin/backup-compact.py, never on a retention run,
+    // so both archives and their markers outlive the copy just published.
+    expect(copies(f.backupDir)).toEqual(
+      ["isomux-2026-08-10.tar.gz", "isomux-2026-08-11.tar.gz", a].sort(),
+    );
     expect(
       fs.existsSync(
         path.join(f.backupDir, "isomux-2026-08-10.tar.gz.verified.json"),
       ),
-    ).toBe(false);
+    ).toBe(true);
     const b = await runBackupOnceForTest(cfg, deps({ now }));
-    expect(copies(f.backupDir)).toEqual([a, b].sort());
+    // Two folders now fill retention 2: neither is pruned, and the archives
+    // were never counted, so nothing else moved either.
+    expect(copies(f.backupDir)).toEqual(
+      ["isomux-2026-08-10.tar.gz", "isomux-2026-08-11.tar.gz", a, b].sort(),
+    );
   });
 
   test("a same-day run gets a new name, also next to a tar.gz of that day", async () => {
@@ -1436,7 +1444,7 @@ describe("older tar.gz copies", () => {
     ).toBe(true);
   });
 
-  test("a real unmarked archive is checked with tar and then counts", async () => {
+  test("a real unmarked archive is checked with tar and kept, not counted", async () => {
     const f = fixture();
     const file = legacyArchive(
       f,
@@ -1444,13 +1452,15 @@ describe("older tar.gz copies", () => {
       BASE - DAY_MS,
       null,
     );
-    const a = await runBackupOnceForTest(
-      { ...config(f), retention: 1 },
-      deps(),
-    );
-    // Verified, it was the oldest of two and was pruned.
-    expect(fs.existsSync(file)).toBe(false);
-    expect(copies(f.backupDir)).toEqual([a]);
+    const cfg = { ...config(f), retention: 1 };
+    const a = await runBackupOnceForTest(cfg, deps());
+    // Verified, and kept: an archive is retired by bin/backup-compact.py.
+    expect(fs.existsSync(file)).toBe(true);
+    expect(copies(f.backupDir)).toEqual(["isomux-2026-08-12.tar.gz", a].sort());
+    // Not a retention slot: the older folder goes to make room, the archive stays.
+    const b = await runBackupOnceForTest(cfg, deps());
+    expect(copies(f.backupDir)).toEqual(["isomux-2026-08-12.tar.gz", b].sort());
+    expect(fs.existsSync(file)).toBe(true);
   });
 
   test("a 0-byte archive with a marker is not a backup", async () => {

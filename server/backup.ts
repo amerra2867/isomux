@@ -1390,14 +1390,19 @@ async function previousCopy(
 }
 
 async function pruneVerified(config: BackupConfig): Promise<void> {
-  const items = listVerifiedBackups(config);
+  // Folder copies only. A legacy tar.gz archive is a pre-folder format and is
+  // permanently the oldest item here, so counting it against `retention` made
+  // every value delete it on the run that published the next copy - the one
+  // pre-migration restore point always went first. Archives are excluded now and
+  // are kept until an owner retires one: bin/backup-compact.py fades an archive
+  // only when a newer archive appears, and the server no longer writes any.
+  // The predicate narrows the type: only a folder can reach the loop, so there
+  // is no archive branch here to read as live.
+  const items = listVerifiedBackups(config).filter(
+    (b): b is VerifiedBackup & { kind: "folder" } => b.kind === "folder",
+  );
   while (items.length > config.retention) {
     const oldest = items.shift()!;
-    if (oldest.kind === "tar") {
-      unlinkSync(oldest.path);
-      unlinkSync(markerPath(oldest.path));
-      continue;
-    }
     // Unpublished first: a prune stopped half-way leaves a partial, which the
     // next start removes, never a broken copy that still has its marker.
     const doomed = partialPath(config.backupDir, Date.now());
