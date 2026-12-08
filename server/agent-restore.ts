@@ -510,6 +510,8 @@ export function createAgentRestore(deps: AgentRestoreDeps) {
       flush: newFlushState(),
       freeModelResend: null,
       freeModelRetryTurn: false,
+      paidModelRetryTurn: false,
+      paidRefusedModels: new Set<string>(),
       lastForcedRecoveryAt: 0,
       recentSteers: [],
       queueDedupe: new Map(),

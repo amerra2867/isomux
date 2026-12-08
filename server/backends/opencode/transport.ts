@@ -2,6 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
   openCodeErrorMessage,
+  openCodeInvalidRequestDetail,
+  openCodeInvalidRequestPayload,
+  openCodeInvalidRequestRefusal,
   openCodeProviderLine,
   openCodeModelUnavailableRefusal,
   openCodeProviderRefusal,
@@ -1669,6 +1672,20 @@ export class OpenCodeTransport {
     // still be in flight.
   }
 
+  async compact(): Promise<void> {
+    // The runtime's own compaction (session.compaction.*): it summarizes the
+    // conversation and keeps the session. The orchestrator asks for it when a
+    // provider refuses a request as too large, so the next turn fits. The
+    // failed turn's interrupt goes first, or the runtime may cancel the
+    // compaction with the run it is stopping.
+    if (!this.sessionId) throw new Error("No session to compact.");
+    await this.previousSessionStop();
+    await this.request(
+      `/api/session/${encodeURIComponent(this.sessionId)}/compact`,
+      { method: "POST", body: "{}" },
+    );
+  }
+
   async approve(approvalId: string, decision: ApprovalDecision): Promise<void> {
     const sessionId = this.pendingPermissions.get(approvalId);
     if (!sessionId || !this.ownsSession(sessionId)) return;
@@ -3141,6 +3158,20 @@ export class OpenCodeTransport {
         });
         return;
       }
+      // A 400 the provider's own validator raised. One line in the log names
+      // the model and what it refused, so a repeat is diagnosable without the
+      // member's transcript; the event lets the orchestrator try another model
+      // once before the member is shown the refusal. A payload-size refusal is
+      // its own class: the orchestrator compacts that one instead of moving,
+      // because another model only helps with a larger window.
+      const invalidRequest =
+        refusal !== null && openCodeInvalidRequestRefusal(error);
+      const invalidRequestPayload =
+        invalidRequest && openCodeInvalidRequestPayload(error);
+      if (invalidRequest)
+        console.warn(
+          `[opencode] ${this.model}: the provider refused the request shape: ${openCodeInvalidRequestDetail(error)}`,
+        );
       settle(
         {
           kind: "turn_completed",
@@ -3149,6 +3180,10 @@ export class OpenCodeTransport {
           // Another model fixes the turn: the line offers the picker.
           ...(refusal !== null && openCodeModelUnavailableRefusal(error)
             ? { modelUnavailable: true as const, pickModel: true as const }
+            : {}),
+          ...(invalidRequest ? { invalidRequest: true as const } : {}),
+          ...(invalidRequestPayload
+            ? { invalidRequestPayload: true as const }
             : {}),
         },
         {

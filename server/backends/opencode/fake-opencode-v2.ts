@@ -171,6 +171,7 @@ type Route =
   | "instructions"
   | "model.select"
   | "interrupt"
+  | "compact"
   | "fork"
   | "delete"
   | "permission.list"
@@ -868,6 +869,10 @@ export function fakeOpenCode(options: FakeOptions = {}) {
         interruptWaiters.splice(0).forEach((resolve) => resolve());
         return json({ interrupted: true });
       });
+    if (method === "POST" && rest[2] === "compact" && rest.length === 3)
+      return r("compact", () =>
+        json({ type: "compaction", delivery: "steer" }),
+      );
     if (method === "POST" && rest[2] === "fork")
       return r("fork", () =>
         json({

@@ -105,6 +105,10 @@ export interface FakeSessionConfig {
     inputIds: string[],
     session: FakeSession,
   ) => Promise<Set<string> | null>;
+  // When set, the session implements BackendSession.compact() (like OpenCode):
+  // each call runs this hook, then counts in compactCount. A hook that throws
+  // rejects the call.
+  onCompact?: (session: FakeSession) => void | Promise<void>;
 }
 
 let fakeInputCounter = 0;
@@ -140,6 +144,9 @@ export class FakeSession implements BackendSession {
   readonly settleCalls: string[][] = [];
   // Present only when FakeSessionConfig.settleInputs is set.
   settleInputs?: (inputIds: string[]) => Promise<Set<string> | null>;
+  // Present only when FakeSessionConfig.onCompact is set.
+  compact?: () => Promise<void>;
+  compactCount = 0;
 
   private readonly inputIds: boolean;
   private buffer: NormalizedEvent[] = [];
@@ -195,6 +202,13 @@ export class FakeSession implements BackendSession {
       this.reloadSkills = async () => {
         onReloadSkills(this);
         this.reloadSkillsCount++;
+      };
+    }
+    const onCompact = cfg.onCompact;
+    if (onCompact) {
+      this.compact = async () => {
+        await onCompact(this);
+        this.compactCount++;
       };
     }
     if (cfg.autoSystemInit ?? true) {

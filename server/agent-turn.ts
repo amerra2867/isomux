@@ -287,6 +287,7 @@ export async function runAgentTurn(opts: RunAgentTurnOpts): Promise<void> {
   const ownPending = managed.sessionManager.pendingTurn;
   managed.freeModelResend = opts.resend ?? null;
   managed.freeModelRetryTurn = opts.modelRetry === true;
+  managed.paidModelRetryTurn = opts.modelRetry === true;
 
   let thrown: unknown = undefined;
 

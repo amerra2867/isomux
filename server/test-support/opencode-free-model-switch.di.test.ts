@@ -12,6 +12,7 @@ import { OfficeState } from "../../shared/office-state.ts";
 import {
   DEFAULT_AGENT_CAPABILITIES,
   LOBBY_ROOM,
+  type BackendModelWire,
   type RoomWire,
 } from "../../shared/types.ts";
 import { createAgentManager } from "../agent-manager.ts";
@@ -63,6 +64,12 @@ async function harness() {
     // Without the flag: a refusal that another model does not fix (a free
     // usage limit).
     flagged: true,
+    // A provider 400 about the request shape (invalidRequest, not payload).
+    invalid: new Set<string>(),
+    // A provider 400 about the payload size: compacted, never switched.
+    payload: new Set<string>(),
+    // The models compacted through BackendSession.compact(), in order.
+    compacts: [] as string[],
     // What the refused turn emitted before its end.
     before: [] as NormalizedEvent[],
   };
@@ -70,8 +77,44 @@ async function harness() {
     storedSessionState: "durable",
     capabilities: { ...DEFAULT_AGENT_CAPABILITIES, topicGen: false },
     session: {
+      onCompact: (session) => {
+        const model = session.opts.modelFamily;
+        backend.compacts.push(model as string);
+        // The runtime's compaction shrinks the context: the same model then
+        // serves the resent turn.
+        backend.payload.delete(model as string);
+      },
       onSend: (_text, _attachments, session) => {
-        if (!backend.refused.has(session.opts.modelFamily)) {
+        const model = session.opts.modelFamily as string;
+        if (backend.payload.has(model)) {
+          session.pushAll([
+            ...backend.before,
+            {
+              kind: "turn_completed",
+              status: "failed",
+              error: 'The provider `opencode` refused the request: "Invalid request parameters"',
+              pickModel: true,
+              invalidRequest: true,
+              invalidRequestPayload: true,
+            },
+          ]);
+          return;
+        }
+        if (backend.invalid.has(model)) {
+          session.pushAll([
+            ...backend.before,
+            {
+              kind: "turn_completed",
+              status: "failed",
+              error:
+                'The provider `opencode` refused the request: "Error validating JSON Schema: None is not of type \'number\'"',
+              pickModel: true,
+              invalidRequest: true,
+            },
+          ]);
+          return;
+        }
+        if (!backend.refused.has(model)) {
           session.completeTurn({ text: "answered" });
           return;
         }
@@ -107,9 +150,20 @@ async function harness() {
     search.calls.push({ agentId: agent.id, refused: refusedModel });
     return search.answer();
   });
+  // Discovery, as the office registers it (listOpenCodeModelsForAgent). The
+  // paid fallback picks from here; the free branch never asks. A discovery
+  // that throws is the same as an empty list for the picker.
+  const lister = { calls: 0, models: [] as BackendModelWire[] };
+  mgr.setOpenCodeModelLister(async () => {
+    lister.calls++;
+    return lister.models;
+  });
 
   let desk = 0;
-  const spawn = async (opts: { seeded: boolean }): Promise<string> => {
+  const spawn = async (opts: {
+    seeded: boolean;
+    model?: string;
+  }): Promise<string> => {
     const info = await mgr.spawn(
       `Agent ${desk}`,
       STATE_ROOT,
@@ -118,7 +172,7 @@ async function harness() {
       undefined,
       ROOM.id,
       undefined,
-      SEEDED,
+      opts.model ?? SEEDED,
       undefined,
       undefined,
       "opencode",
@@ -143,11 +197,21 @@ async function harness() {
     logs(agentId, "system").filter(
       (e) => e.content.includes(from) && e.content.includes(to),
     );
+  // The one paid-lane line: both models named, nothing silent.
+  const paidLines = (agentId: string) =>
+    logs(agentId, "system").filter((e) =>
+      e.content.includes("provider refused shape"),
+    );
+  // The one compaction line.
+  const compactLines = (agentId: string) =>
+    logs(agentId, "system").filter((e) =>
+      e.content.includes("refused the request as too large"),
+    );
   const done = (agentId: string) => {
     const state = mgr.getAgent(agentId)?.state;
     return state === "waiting_for_response" || state === "error";
   };
-  return { mgr, fake, backend, search, spawn, sends, logs, switchLines, done };
+  return { mgr, fake, backend, search, lister, spawn, sends, logs, switchLines, paidLines, compactLines, done };
 }
 
 describe("an agent the office seeded on a free model", () => {
@@ -385,5 +449,177 @@ describe("an agent whose model a member chose", () => {
     await h.mgr.sendMessage(id, "alpha message", "tester");
     await waitUntil(() => h.logs(id, "error").length > 0, "error line");
     expect(h.search.calls).toEqual([]);
+  });
+});
+
+// Paid-lane recovery (task 2026-12-08): a provider 400 on the request shape
+// moves a paid model once, to a same-provider sibling of the same or a cheaper
+// family, never back; a payload-size 400 is compacted instead of moved.
+const PAID = "opencode-go/deepseek-v4.1-flash";
+const SIBLING = "opencode-go/deepseek-v4.1";
+const CHEAPER = "opencode-go/mimo-v2.6";
+const DEARER = "opencode-go/claude-sonnet-4-5";
+const OTHER_PROVIDER = "openrouter/deepseek-v4.1";
+const model = (id: string, extra: Partial<BackendModelWire> = {}) => ({
+  id,
+  label: id,
+  supportedEfforts: [],
+  ...extra,
+});
+
+describe("an agent on a paid model", () => {
+  it("moves once to its sibling, names both models, and sends the message again", async () => {
+    const h = await harness();
+    h.backend.invalid.add(PAID);
+    h.lister.models = [
+      model(PAID),
+      model(DEARER),
+      model(SIBLING),
+      model(OTHER_PROVIDER),
+    ];
+    const id = await h.spawn({ seeded: false, model: PAID });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(() => h.sends(id).length === 2 && h.done(id), "resent");
+    expect(h.lister.calls).toBe(1);
+    expect(h.sends(id).map((m) => m.model)).toEqual([PAID, SIBLING]);
+    expect(h.sends(id)[1].text).toBe(h.sends(id)[0].text);
+    expect(h.mgr.getAgent(id)?.modelFamily).toBe(SIBLING);
+    expect(h.mgr.getAgent(id)?.officeFreeModel).toBeUndefined();
+    expect(h.paidLines(id)).toHaveLength(1);
+    const line = h.paidLines(id)[0].content;
+    expect(line).toContain(PAID);
+    expect(line).toContain(SIBLING);
+    expect(h.logs(id, "error")).toEqual([]);
+    expect(h.mgr.getAgent(id)?.state).toBe("waiting_for_response");
+  });
+
+  it("does not move up in price: with only a dearer family available it keeps today's error", async () => {
+    const h = await harness();
+    h.backend.invalid.add(PAID);
+    h.lister.models = [model(PAID), model(DEARER)];
+    const id = await h.spawn({ seeded: false, model: PAID });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(() => h.logs(id, "error").length > 0, "error line");
+    await sleep(50);
+    expect(h.sends(id).map((m) => m.model)).toEqual([PAID]);
+    expect(h.mgr.getAgent(id)?.modelFamily).toBe(PAID);
+    expect(h.paidLines(id)).toEqual([]);
+    expect(h.mgr.getAgent(id)?.state).toBe("error");
+  });
+
+  it("never moves back to a model that already refused it", async () => {
+    const h = await harness();
+    h.backend.invalid.add(PAID);
+    h.lister.models = [model(PAID), model(SIBLING), model(CHEAPER)];
+    const id = await h.spawn({ seeded: false, model: PAID });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(
+      () => h.mgr.getAgent(id)?.modelFamily === SIBLING && h.done(id),
+      "moved to the sibling",
+    );
+    expect(h.sends(id).map((m) => m.model)).toEqual([PAID, SIBLING]);
+    // The next turn refuses the sibling too. The sibling's family is dearer
+    // than mimo, but the pair already left is out, so the walk goes forward.
+    h.backend.invalid.add(SIBLING);
+    await h.mgr.sendMessage(id, "bravo message", "tester");
+    await waitUntil(
+      () => h.mgr.getAgent(id)?.modelFamily === CHEAPER && h.done(id),
+      "moved forward",
+    );
+    expect(h.sends(id).map((m) => m.model)).toEqual([
+      PAID,
+      SIBLING,
+      SIBLING,
+      CHEAPER,
+    ]);
+    expect(h.paidLines(id)).toHaveLength(2);
+    expect(h.mgr.getAgent(id)?.modelFamily).toBe(CHEAPER);
+  });
+
+  it("moves but does not resend a paid turn that already ran a tool", async () => {
+    const h = await harness();
+    h.backend.invalid.add(PAID);
+    h.backend.before = [
+      {
+        kind: "tool_call",
+        toolUseId: "tool-1",
+        name: "bash",
+        input: { command: "echo side effect" },
+      },
+    ];
+    h.lister.models = [model(PAID), model(SIBLING)];
+    const id = await h.spawn({ seeded: false, model: PAID });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(
+      () => h.mgr.getAgent(id)?.modelFamily === SIBLING && h.done(id),
+      "moved",
+    );
+    await sleep(50);
+    expect(h.sends(id).map((m) => m.model)).toEqual([PAID]);
+    expect(h.paidLines(id)).toHaveLength(1);
+    expect(h.logs(id, "error")).toHaveLength(1);
+  });
+
+  it("never moves a free model onto a paid one", async () => {
+    const h = await harness();
+    const FREE = "opencode-go/mimo-v2.6-free";
+    h.backend.invalid.add(FREE);
+    h.lister.models = [model(FREE, { isFree: true }), model(SIBLING)];
+    const id = await h.spawn({ seeded: false, model: FREE });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(() => h.logs(id, "error").length > 0, "error line");
+    await sleep(50);
+    expect(h.sends(id).map((m) => m.model)).toEqual([FREE]);
+    expect(h.mgr.getAgent(id)?.modelFamily).toBe(FREE);
+    expect(h.paidLines(id)).toEqual([]);
+  });
+
+  it("compacts a payload-size 400 instead of switching, then sends the message again", async () => {
+    const h = await harness();
+    h.backend.payload.add(PAID);
+    // A switch would be available; the payload class must not take it.
+    h.lister.models = [model(PAID), model(SIBLING)];
+    const id = await h.spawn({ seeded: false, model: PAID });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(() => h.sends(id).length === 2 && h.done(id), "resent");
+    expect(h.backend.compacts).toEqual([PAID]);
+    expect(h.lister.calls).toBe(0);
+    expect(h.sends(id).map((m) => m.model)).toEqual([PAID, PAID]);
+    expect(h.mgr.getAgent(id)?.modelFamily).toBe(PAID);
+    expect(h.compactLines(id)).toHaveLength(1);
+    expect(h.paidLines(id)).toEqual([]);
+    expect(h.logs(id, "error")).toEqual([]);
+  });
+});
+
+// The free lane's 400 branch (the widened gate) and its payload exception.
+describe("an agent the office seeded on a free model, on a request-shape 400", () => {
+  it("moves once on invalidRequest and sends the message again", async () => {
+    const h = await harness();
+    h.backend.invalid.add(SEEDED);
+    const id = await h.spawn({ seeded: true });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(() => h.sends(id).length === 2 && h.done(id), "resent");
+    expect(h.search.calls).toEqual([{ agentId: id, refused: SEEDED }]);
+    expect(h.sends(id).map((m) => m.model)).toEqual([SEEDED, NEXT]);
+    expect(h.mgr.getAgent(id)?.modelFamily).toBe(NEXT);
+    expect(h.switchLines(id)).toHaveLength(1);
+    expect(h.logs(id, "error")).toEqual([]);
+  });
+
+  it("compacts a payload-size 400 rather than moving the free lane", async () => {
+    const h = await harness();
+    h.backend.payload.add(SEEDED);
+    // Only the payload refusal applies: the compaction fixes it.
+    h.backend.refused.delete(SEEDED);
+    const id = await h.spawn({ seeded: true });
+    await h.mgr.sendMessage(id, "alpha message", "tester");
+    await waitUntil(() => h.sends(id).length === 2 && h.done(id), "resent");
+    expect(h.backend.compacts).toEqual([SEEDED]);
+    expect(h.search.calls).toEqual([]);
+    expect(h.sends(id).map((m) => m.model)).toEqual([SEEDED, SEEDED]);
+    expect(h.mgr.getAgent(id)?.modelFamily).toBe(SEEDED);
+    expect(h.compactLines(id)).toHaveLength(1);
+    expect(h.logs(id, "error")).toEqual([]);
   });
 });

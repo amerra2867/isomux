@@ -2345,6 +2345,49 @@ describe("OpenCode 2 failures (T10)", () => {
     );
   });
 
+  it("marks a 400 from the provider's validator so another model can be tried", async () => {
+    const h = setup({
+      fake: { turns: [fixtureTurn("probe-invalid-request-400")] },
+    });
+    const { end } = await h.turn();
+    expect(end?.status).toBe("failed");
+    expect((end as { invalidRequest?: boolean }).invalidRequest).toBe(true);
+    // The probe's words are not a size class: this one moves lanes.
+    expect(
+      (end as { invalidRequestPayload?: boolean }).invalidRequestPayload,
+    ).toBeUndefined();
+  });
+
+  it("marks a payload-size 400 as the compaction class, not a lane move", async () => {
+    const h = setup({
+      fake: {
+        turns: [
+          failingTurn({
+            type: "provider.invalid-request",
+            message: "Invalid request parameters",
+            status: 400,
+          }),
+        ],
+      },
+    });
+    const { end } = await h.turn();
+    expect(end?.status).toBe("failed");
+    expect((end as { invalidRequest?: boolean }).invalidRequest).toBe(true);
+    expect(
+      (end as { invalidRequestPayload?: boolean }).invalidRequestPayload,
+    ).toBe(true);
+  });
+
+  it("asks the runtime to compact the session in place", async () => {
+    const h = setup({ fake: { turns: [fixtureTurn("text-reasoning")] } });
+    const { end } = await h.turn();
+    expect(end?.status).toBe("completed");
+    await h.transport.compact();
+    expect(h.fake.calls("POST", /\/api\/session\/[^/]+\/compact$/)).toHaveLength(
+      1,
+    );
+  });
+
   it("never reads the provider's response body", async () => {
     const sunk: string[] = [];
     const h = setup({
