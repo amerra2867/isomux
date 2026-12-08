@@ -1,0 +1,1419 @@
+/*
+ * The hosted dashboard, dressed as the isomux landing page.
+ *
+ * The ruling for this work is that the landing IS the design, so the palette,
+ * type, spacing and component shapes below are copied from site/index.html and
+ * site/docs/_styles.css rather than chosen here. A second set of near-miss
+ * values would be a second design system, which is the thing to avoid.
+ *
+ * Blocks marked EXTENSION are the three places the landing has no answer:
+ * forms, the colours a status needs, and a focus ring. Each says what it is
+ * derived from.
+ *
+ * There is no theme toggle and no saved preference. The landing's light
+ * palette is honoured through prefers-color-scheme and nothing else.
+ */
+
+/* ---------- Palette ---------- */
+
+/* site/index.html :root, verbatim. */
+:root {
+  --bg: #0a0e16;
+  --bg-surface: #161b22;
+  --bg-card: #1c2128;
+  --text: #f0f3f6;
+  --text-dim: #bcc5d0;
+  --accent: #50b86c;
+  --accent-hover: #3da85a;
+  --border: #30363d;
+  /* site/docs/_styles.css, for the sticky top bar. */
+  --topbar-bg: rgba(10, 14, 22, 0.92);
+  /* The landing's --max-width for the customer's surfaces, the docs'
+     --layout-max for the operator's denser ones. */
+  --page-max: 960px;
+  --page-max-wide: 1180px;
+
+  /* EXTENSION - status colours. The landing carries one colour and already
+     means "good" by it, so a finished step keeps the accent green. Its greys
+     (#0a0e16, #161b22, #30363d) are GitHub's dark tones, so failure and doubt
+     are taken from that same family rather than from a new palette. The
+     tint/line alphas repeat the landing's .free-badge (0.1 fill, 0.3 line), so
+     a status chip is that badge re-tinted rather than a new component. */
+  --ok: var(--accent);
+  --ok-tint: rgba(80, 184, 108, 0.1);
+  --ok-line: rgba(80, 184, 108, 0.3);
+  --warn: #d29922;
+  --warn-tint: rgba(210, 153, 34, 0.1);
+  --warn-line: rgba(210, 153, 34, 0.3);
+  --danger: #f85149;
+  --danger-tint: rgba(248, 81, 73, 0.1);
+  --danger-line: rgba(248, 81, 73, 0.35);
+
+  /* EXTENSION - the outline of an INTERACTIVE control, and only of one. A
+     button or a field sits on a card in the same family of near-blacks as the
+     card itself, so the boundary is the only thing that says "this is a
+     control", and --border reaches 1.42:1 against a card - well under the 3:1
+     that a component boundary needs. Cards, rules and chips keep --border:
+     they are not controls, and widening the line there would redraw the whole
+     page. */
+  --control-border: #6e7681;
+
+  /* EXTENSION - the fill of a secondary button and of the language switch.
+     It must differ from the card it sits on and from the page, so a button
+     reads as a button with no outline at all, and the label must keep its
+     contrast on it, disabled included: --text 12.48:1, --text-dim 7.97:1;
+     against --bg-card 1.17:1, --bg-surface 1.25:1. */
+  --btn-fill: #262d36;
+  --topbar-height: 56px;
+
+  color-scheme: dark;
+}
+
+/* site/index.html's light block, verbatim, with the status hues darkened the
+   same way the landing darkens its accent for white backgrounds. */
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f6f9;
+    --bg-surface: #ffffff;
+    --bg-card: #eef1f5;
+    --text: #1a2030;
+    --text-dim: #5a6a80;
+    /* The landing's light accent: #16803f reaches 5.01:1 on white and 4.63:1
+       on the page. The landing's old #1f9550 (3.84 and 3.54) missed AA. */
+    --accent: #16803f;
+    --accent-hover: #116932;
+    --border: #d8dde6;
+    --topbar-bg: rgba(244, 246, 249, 0.92);
+
+    /* A lighter wash than the dark palette's: a dark word on a pale tint of
+       itself loses contrast as the tint deepens, and a chip word is 12.8px, so
+       it needs the full 4.5:1. */
+    --ok-tint: rgba(22, 128, 63, 0.06);
+    --ok-line: rgba(22, 128, 63, 0.35);
+    --warn: #9a6700;
+    --warn-tint: rgba(154, 103, 0, 0.06);
+    --warn-line: rgba(154, 103, 0, 0.35);
+    --danger: #cf222e;
+    --danger-tint: rgba(207, 34, 46, 0.06);
+    --danger-line: rgba(207, 34, 46, 0.35);
+
+    --control-border: #767f8c;
+
+    /* --text 13.19:1, --text-dim 4.57:1; against --bg-card 1.07:1,
+       --bg-surface 1.21:1. */
+    --btn-fill: #e6eaf0;
+
+    color-scheme: light;
+  }
+}
+
+/* ---------- Base ---------- */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family:
+    "Inter",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Helvetica,
+    Arial,
+    sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.6;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+
+h1,
+h2,
+h3 {
+  font-family:
+    "Space Grotesk",
+    -apple-system,
+    sans-serif;
+}
+
+/* EXTENSION - the focus ring. The landing has no interactive surface beyond
+   its links, and an outline in the accent alone would vanish into the fill of
+   an accent-coloured button. The offset is what makes it survive there: the
+   ring is drawn clear of the element with the page showing through the gap, so
+   it reads on a green button, a bordered card and a bare link alike. */
+:where(a, button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ---------- Top bar ---------- */
+
+/* site/docs/_styles.css .topbar. It carries the brand, the nav and the
+   account once the visitor is known to be signed in, and the language switch.
+   Its height is fixed, so the signed-in half arriving after the session probe
+   moves nothing below it. */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background: var(--topbar-bg);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-inner {
+  position: relative;
+  max-width: var(--page-max-wide);
+  height: var(--topbar-height);
+  margin: 0 auto;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  color: var(--text);
+}
+.brand:hover {
+  text-decoration: none;
+}
+.wordmark {
+  font-family:
+    "Space Grotesk",
+    -apple-system,
+    sans-serif;
+  font-weight: 700;
+  font-size: 1.1rem;
+}
+.topbar-nav {
+  display: flex;
+  gap: 20px;
+  font-size: 0.9rem;
+}
+.topbar-nav a {
+  color: var(--text-dim);
+}
+.topbar-nav a[aria-current] {
+  color: var(--text);
+}
+.topbar-end {
+  margin-left: auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.topbar-email {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-size: 0.88rem;
+}
+.topbar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--btn-fill);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.topbar button:hover {
+  border-color: var(--control-border);
+}
+.topbar-menu-button {
+  display: none !important;
+  width: 38px;
+  padding: 0 !important;
+}
+.topbar-menu-button svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.topbar-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 16px;
+  z-index: 60;
+  width: 240px;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+}
+.topbar-menu a {
+  padding: 10px 12px;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 0.92rem;
+}
+.topbar-menu a[aria-current] {
+  background: var(--bg-card);
+}
+.topbar-menu-email {
+  margin-top: 4px;
+  padding: 10px 12px 6px;
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+.topbar-menu button {
+  margin: 4px 6px 6px;
+  justify-content: flex-start;
+}
+/* The application's own favicon, as a background rather than an inline <svg>:
+   the mark contains a ">_" glyph, and inline it would put those two characters
+   into the page's text. As a background image it is a picture of the mark and
+   the document stays wordless. */
+.brand-mark {
+  display: block;
+  width: 26px;
+  height: 26px;
+  background-repeat: no-repeat;
+  background-size: contain;
+  background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><polygon points='2,10 16,18 16,30 2,22' fill='%23209050'/><polygon points='30,10 16,18 16,30 30,22' fill='%23186840'/><polygon points='16,8 24,12.5 16,17 8,12.5' fill='%230d1117'/><text x='16' y='14.5' text-anchor='middle' font-size='6' font-family='monospace' font-weight='bold' fill='%23E6F5EC'>%3E_</text><polygon points='16,2 2,10 8,12.5 16,8' fill='%233AC874'/><polygon points='16,2 30,10 24,12.5 16,8' fill='%234BE88A'/><polygon points='2,10 16,18 16,17 8,12.5' fill='%2330B76A'/><polygon points='30,10 16,18 16,17 24,12.5' fill='%2341D57E'/></svg>");
+}
+
+/* The language switch sits at the far end of the bar, opposite the mark: the
+   landing's language menu (site/footer.css .lang-switch), opening downward and
+   aligned to the right edge because it sits at the top right. The language
+   NAMES are never translated, so they read the same in every language. */
+.language-switch {
+  position: relative;
+  font-size: 0.85rem;
+}
+.language-switch summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--btn-fill);
+  color: var(--text);
+  user-select: none;
+}
+.language-switch summary::-webkit-details-marker {
+  display: none;
+}
+.language-switch summary:hover {
+  border-color: var(--accent);
+}
+.language-switch svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.language-switch .language-chevron {
+  width: 12px;
+  height: 12px;
+  transition: transform 0.15s;
+}
+.language-switch details[open] .language-chevron {
+  transform: rotate(180deg);
+}
+.language-switch .language-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+}
+.language-switch .language-menu button {
+  background: none;
+  border: none;
+  border-radius: 4px;
+  padding: 6px 10px;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.language-switch .language-menu button:hover,
+.language-switch .language-menu button:focus-visible {
+  background: var(--bg-card);
+  color: var(--accent);
+}
+
+/* ---------- Page column ---------- */
+
+/* The chrome lives in the layout, so every page's own <main> is the column.
+   Styling it by element keeps the page components free of wrappers. */
+main {
+  max-width: var(--page-max);
+  margin: 0 auto;
+  padding: 32px 24px 64px;
+}
+main.wide,
+main:has(> .office-columns) {
+  max-width: var(--page-max-wide);
+}
+.back-link {
+  margin-bottom: 12px;
+}
+
+/* site/docs/_styles.css .content h1/h2/h3. The rules divide a long page into
+   sections without a box around each one, which is what these surfaces need:
+   the office dashboard is one continuous read. */
+main h1 {
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0 0 24px;
+  overflow-wrap: anywhere;
+}
+main h2 {
+  font-size: 1.4rem;
+  font-weight: 700;
+  margin: 36px 0 12px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+}
+main h2:first-of-type {
+  margin-top: 28px;
+}
+/* A page whose first section opens immediately under the title would draw the
+   title's rule and the section's rule as two parallel lines. */
+main h1 + h2 {
+  border-top: none;
+  padding-top: 0;
+}
+
+/* The title row of a page: the heading, a status chip beside it, and the
+   page's one main action at the far end. */
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 14px;
+  margin-bottom: 24px;
+}
+.page-head h1 {
+  margin: 0;
+}
+.page-head > .btn {
+  margin-left: auto;
+}
+.btn-add::before {
+  content: "+";
+  margin-right: 6px;
+  font-size: 1.1em;
+}
+main h3 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--accent);
+  margin: 20px 0 8px;
+}
+main p {
+  color: var(--text-dim);
+  margin-bottom: 12px;
+}
+main strong {
+  color: var(--text);
+}
+
+/* The landing sets body copy a step below the reading size and lets the
+   headings carry the weight. */
+.note {
+  color: var(--text-dim);
+  font-size: 0.9rem;
+}
+.lead {
+  font-size: 1.05rem;
+}
+
+/* An address is monospace and accent-coloured on the hosted page, and a
+   hostname here is the same kind of thing. */
+.address {
+  font-family: "SF Mono", "Fira Code", "Fira Mono", Menlo, monospace;
+  color: var(--accent);
+}
+.mono {
+  font-family: "SF Mono", "Fira Code", "Fira Mono", Menlo, monospace;
+  font-size: 0.86rem;
+}
+
+/* ---------- Cards ---------- */
+
+/* site/hosted.html .card / site/index.html .setup-card. */
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px 22px;
+  margin-bottom: 18px;
+}
+.card > :last-child {
+  margin-bottom: 0;
+}
+.card-narrow {
+  max-width: 26rem;
+}
+/* The office list: a grid of cards, each one link to its office. */
+.office-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.office-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  color: inherit;
+}
+.office-card:hover {
+  border-color: var(--accent);
+  text-decoration: none;
+}
+.office-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.office-card .address {
+  color: var(--text);
+  font-size: 1.02rem;
+  overflow-wrap: anywhere;
+}
+.office-card-plan span + span::before {
+  content: "\00b7";
+  margin: 0 0.5em;
+}
+.office-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.office-card-action {
+  margin-left: auto;
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+/* A deleted office: no fill, a dimmed address and the plain chip. */
+.office-card[data-ended] {
+  background: transparent;
+}
+.office-card[data-ended] .address {
+  color: var(--text-dim);
+}
+/* The back link above a page sits on that page's column. */
+.page-back {
+  max-width: var(--page-max);
+  margin: 24px auto 0;
+  padding: 0 24px;
+}
+.page-back:has(+ main > .office-columns) {
+  max-width: var(--page-max-wide);
+}
+.page-back + main {
+  padding-top: 12px;
+}
+/* A heading that opens a card is the card's title, so it drops the rule and
+   the air the page-level heading uses to separate one section from the next. */
+.card > h2:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+  font-size: 1.1rem;
+}
+
+/* site/docs/_styles.css blockquote: a 3px accent rule, a wash of the same
+   colour, and the corners squared on the ruled side. Used here for anything
+   that speaks up - the attention banner and the handoff nag. */
+.callout {
+  border-left: 3px solid var(--accent);
+  background: var(--ok-tint);
+  padding: 12px 16px;
+  margin: 16px 0;
+  border-radius: 0 6px 6px 0;
+}
+.callout > :last-child {
+  margin-bottom: 0;
+}
+.callout-danger {
+  border-left-color: var(--danger);
+  background: var(--danger-tint);
+}
+/* A callout that asks for one step: the sentences on the left, the button
+   on the right, until the line runs out. */
+.callout-action > form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+}
+.callout-action > form > div {
+  flex: 1 1 18rem;
+}
+.callout-action > form > div > :last-child {
+  margin-bottom: 0;
+}
+/* The icon is a picture and the heading beside it is the sentence: the banner
+   is legible with no colour at all, which is the point of carrying both. */
+.callout-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.callout-head svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.callout-danger .callout-head svg {
+  fill: var(--danger);
+}
+/* A callout that IS one sentence, rather than one that contains sentences. The
+   red stays in the rule and the wash; the sentence itself is full-strength text
+   so that a refusal is the most readable thing on the page rather than the
+   least. */
+p.callout-danger {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ---------- Status chip ---------- */
+
+/* site/index.html .free-badge, re-tinted. The word inside it comes from the
+   data, so the chip still says which state it is in when the colour is not
+   available to the reader. */
+[data-state] {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 0 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: var(--bg-card);
+  white-space: nowrap;
+}
+[data-state="done"] {
+  color: var(--ok);
+  background: var(--ok-tint);
+  border-color: var(--ok-line);
+}
+[data-state="active"],
+[data-state="checking"] {
+  color: var(--warn);
+  background: var(--warn-tint);
+  border-color: var(--warn-line);
+}
+[data-state="failed"] {
+  color: var(--danger);
+  background: var(--danger-tint);
+  border-color: var(--danger-line);
+}
+
+.period-end {
+  color: var(--danger);
+}
+
+/* The plan line starts with Stripe's lowercase status word or a lowercase
+   catalog phrase; on screen it reads as a sentence. */
+.plan-line::first-letter {
+  text-transform: uppercase;
+}
+
+/* ---------- Rows ---------- */
+
+/* The docs stylesheet's table treatment, applied to the lists this
+   application actually renders. A list is not turned into a table: the row is
+   given the rule and the padding a table row would have. */
+.rows {
+  list-style: none;
+}
+.rows > li {
+  color: var(--text-dim);
+  padding: 10px 0 10px 14px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid transparent;
+}
+.rows > li:last-child {
+  border-bottom: none;
+}
+/* The severity is already on the row, so its colour needs no new markup. */
+.rows > li[data-severity="warning"] {
+  border-left-color: var(--warn);
+}
+.rows > li[data-severity="warning"] strong {
+  color: var(--warn);
+}
+.rows > li[data-severity="critical"] {
+  border-left-color: var(--danger);
+}
+.rows > li[data-severity="critical"] strong {
+  color: var(--danger);
+}
+
+/* The provisioning ladder. The marker is a box rather than a number: a counter
+   would put digits into the page's text, and the state is already named in the
+   chip at the end of the row. */
+.ladder {
+  list-style: none;
+}
+.ladder > li {
+  position: relative;
+  color: var(--text-dim);
+  padding: 8px 0 8px 22px;
+  border-bottom: 1px solid var(--border);
+}
+.ladder > li:last-child {
+  border-bottom: none;
+}
+.ladder > li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 1.15em;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border);
+}
+.ladder > li:has([data-state="done"])::before {
+  background: var(--ok);
+}
+.ladder > li:has([data-state="active"])::before,
+.ladder > li:has([data-state="checking"])::before {
+  background: var(--warn);
+}
+.ladder > li:has([data-state="failed"])::before {
+  background: var(--danger);
+}
+.step-duration {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  margin-left: 0.45em;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------- Buttons ---------- */
+
+/* site/index.html .btn / .btn-primary and site/hosted.html .btn-secondary.
+   Every button starts as the secondary shape, so one that is added later is
+   styled before anyone remembers to class it.
+
+   Two measured departures from the landing, both flagged in the slice report:
+   the outline is --control-border (hosted.html already firms this line up in
+   light mode for the same reason - it just does not go far enough to be a
+   boundary), and the primary label is the PAGE colour rather than white. White
+   on the landing's dark accent is 2.50:1, which is not a near miss; the page
+   colour on the same fill is 7.74:1 and leaves the fill - the thing the eye
+   reads as the brand - exactly as the landing has it. */
+/* `.btn` rather than `a.btn`: an element-qualified selector would outrank the
+   primary rule below on specificity and quietly grey out every primary link. */
+main button,
+main .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--btn-fill);
+  border: 1px solid var(--control-border);
+  color: var(--text);
+  text-decoration: none;
+  transition:
+    background 0.15s,
+    border-color 0.15s;
+}
+main button:hover:not(:disabled),
+main .btn:hover {
+  border-color: var(--text-dim);
+  text-decoration: none;
+}
+/* A disabled button here still SAYS something - "Restarting...", "Asking for
+   an invite" - so it is muted rather than faded. A blanket opacity took the
+   label to 3.20:1 in the dark palette, which is a sentence the customer is
+   meant to read and could not. */
+main button:disabled {
+  background: var(--btn-fill);
+  border-color: var(--border);
+  color: var(--text-dim);
+  cursor: default;
+}
+main .btn-primary {
+  padding: 0 20px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+main .btn-block {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+}
+main .btn-block svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+main .btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  text-decoration: none;
+}
+
+/* A button and the sentence that qualifies it sit on one line until the line
+   runs out, which is how every caveat in these pages is written. */
+.action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.action span {
+  color: var(--text-dim);
+  font-size: 0.9rem;
+}
+
+.handoff-steps {
+  margin: 20px 0 0;
+  padding-left: 24px;
+}
+.handoff-steps > li {
+  padding-left: 6px;
+  margin-bottom: 24px;
+}
+.handoff-steps > li:last-child {
+  margin-bottom: 0;
+}
+.handoff-steps h3 {
+  margin-bottom: 10px;
+}
+.handoff-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 16px 0;
+  font-weight: 600;
+}
+.handoff-confirm input {
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+}
+.handoff-status:empty {
+  margin: 0;
+}
+
+/* ---------- Forms ---------- */
+
+/* EXTENSION - the landing has no form. The control is recessed to the page
+   background inside a card, which is the same relationship the landing's
+   <pre> has to the card it sits in, and it borrows that card's border and
+   radius rather than introducing a new pair. Scoped to .form so the rule
+   cannot restack a label anywhere else. */
+.form p {
+  margin-bottom: 14px;
+}
+.form label {
+  display: block;
+  color: var(--text-dim);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.form input,
+.form select,
+.form textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 12px;
+  background: var(--bg);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 0.95rem;
+  color: var(--text);
+}
+.form input:focus,
+.form select:focus,
+.form textarea:focus {
+  border-color: var(--accent);
+}
+.form .key-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.form .key-confirm input {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.form p > .note {
+  display: block;
+  margin-top: 8px;
+}
+.form .key-field {
+  position: relative;
+  display: block;
+}
+.form .key-field textarea {
+  padding-top: 104px;
+}
+.form .key-field .key-copy {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  min-width: 136px;
+}
+.form .key-field .key-reveal {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+}
+.form .key-field .key-download {
+  position: absolute;
+  top: 56px;
+  right: 10px;
+}
+.form .copy-status {
+  position: absolute;
+  top: 18px;
+  right: 166px;
+  color: var(--text-dim);
+  font-size: 0.9rem;
+}
+.form fieldset {
+  margin: 0 0 18px;
+  padding: 0;
+  border: 0;
+}
+.form legend {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+.form .plan-option {
+  position: relative;
+  padding: 12px 12px 12px 42px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.form .plan-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.form .plan-option:has(:checked) {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+/* The radio inside keeps the keyboard focus; the card shows it. */
+.form .plan-option:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.form .plan-option input {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.form .plan-option .note {
+  display: block;
+  margin-top: 3px;
+  font-weight: 400;
+}
+
+/* ---------- Landing hero ---------- */
+
+/* site/hosted.html .hero: the same heading, the same tagline and a still of
+   the same office. */
+main.hero {
+  text-align: center;
+  padding-top: 40px;
+}
+main.hero h1 {
+  font-size: 2.6rem;
+  line-height: 1.1;
+  margin-bottom: 0;
+}
+.hero-tagline {
+  margin: 14px 0 0;
+  font-family:
+    "Space Grotesk",
+    -apple-system,
+    sans-serif;
+  font-size: 1.15rem;
+  font-weight: 500;
+}
+.hero-art {
+  display: block;
+  width: 480px;
+  max-width: 100%;
+  height: auto;
+  margin: 12px auto 8px;
+}
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+/* ---------- Sign-in card ---------- */
+
+main.auth-page {
+  max-width: 440px;
+  padding-top: 56px;
+}
+.auth-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 32px 32px 28px;
+  margin-bottom: 18px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+}
+.auth-card > .brand-mark {
+  width: 40px;
+  height: 40px;
+  margin: 0 auto 14px;
+}
+main .auth-card h1 {
+  text-align: center;
+  font-size: 1.6rem;
+  margin-bottom: 4px;
+}
+main .auth-card h2 {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+  font-size: 1.1rem;
+}
+.auth-sub {
+  text-align: center;
+  font-size: 0.9rem;
+}
+main .auth-sub {
+  margin-bottom: 22px;
+}
+.auth-card .form > p {
+  margin-bottom: 14px;
+}
+main .auth-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0;
+  font-size: 0.82rem;
+}
+.auth-or::before,
+.auth-or::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.policy-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 22px;
+  padding: 6px 0;
+  font-size: 0.8rem;
+}
+.policy-links a {
+  color: var(--text-dim);
+}
+
+/* ---------- Office page ---------- */
+
+/* Two columns: the work on the left, the plan and the controls on the right.
+   The DOM order is the reading order, and a narrow screen stacks the two. */
+.office-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.office-columns .handoff-steps {
+  margin-top: 8px;
+}
+.office-columns .handoff-steps h3 {
+  color: var(--text);
+}
+
+/* ---------- Signup ---------- */
+
+/* Numbered cards: the number is a counter on each card's own title, so no
+   digit enters the page's text. */
+.signup-steps {
+  counter-reset: signup-step;
+}
+.signup-step {
+  counter-increment: signup-step;
+}
+.signup-step > :first-child > label:first-child,
+.signup-step > fieldset > legend,
+.signup-step > p:first-child > label:first-child {
+  font-family:
+    "Space Grotesk",
+    -apple-system,
+    sans-serif;
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.signup-step > :first-child > label:first-child::before,
+.signup-step > fieldset > legend::before,
+.signup-step > p:first-child > label:first-child::before {
+  content: counter(signup-step);
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 10px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-card);
+  font-family: Inter, sans-serif;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.signup-step fieldset {
+  margin-bottom: 14px;
+}
+.signup-pay {
+  margin-top: 6px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+/* ---------- Responsive ---------- */
+
+/* The landing's breakpoint and its narrower gutter. */
+@media (max-width: 860px) {
+  .office-columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar-inner {
+    padding: 0 16px;
+    gap: 10px;
+  }
+  /* The nav, the address and Sign out move into the menu; the language
+     switch keeps only its globe. */
+  .topbar-nav,
+  .topbar-email,
+  .topbar-signout {
+    display: none !important;
+  }
+  .topbar-menu-button {
+    display: inline-flex !important;
+  }
+  .language-switch [data-testid="language-current"],
+  .language-switch .language-chevron {
+    display: none;
+  }
+  .office-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .page-head > .btn {
+    margin-left: 0;
+  }
+  main.hero h1 {
+    font-size: 2rem;
+  }
+  main.auth-page {
+    padding-top: 24px;
+  }
+  .auth-card {
+    padding: 26px 20px;
+  }
+  main {
+    padding: 24px 16px 48px;
+  }
+  main h1 {
+    font-size: 1.6rem;
+    padding-bottom: 16px;
+  }
+  main h2 {
+    font-size: 1.2rem;
+  }
+  .card {
+    padding: 14px 16px;
+  }
+  .form .key-field textarea {
+    padding-top: 156px;
+  }
+  .form .key-field .key-copy {
+    top: 56px;
+    left: 10px;
+    right: auto;
+  }
+  .form .key-field .key-download {
+    top: 102px;
+    left: 10px;
+    right: auto;
+  }
+  .form .copy-status {
+    top: 64px;
+    right: 10px;
+  }
+}
+
+/* The critical-issue status page (/status/<token>/<n>): one update per
+   block, the newest with the accent rule, and the current estimate large. */
+.upd {
+  border-left: 3px solid var(--border);
+  padding: 2px 0 2px 16px;
+  margin: 0 0 22px;
+}
+.upd.latest {
+  border-left-color: var(--accent);
+}
+.upd .when {
+  color: var(--text-dim);
+  font-size: 0.85rem;
+  margin: 0 0 6px;
+}
+.upd dl {
+  margin: 0;
+}
+.upd dt {
+  color: var(--text-dim);
+  font-size: 0.82rem;
+  font-weight: 600;
+  margin-top: 6px;
+}
+.upd dd {
+  margin: 2px 0 0;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+.eta {
+  font-family: "Space Grotesk", sans-serif;
+  font-size: 1.35rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+/* The menu panel is for the narrow bar only: hidden when closed, and never
+   shown on a wide screen, where the bar holds the same links. */
+.topbar-menu[hidden] {
+  display: none;
+}
+@media (min-width: 641px) {
+  .topbar-menu {
+    display: none;
+  }
+}
+
+/* ---------- Enterprise account (app/enterprise) ---------- */
+
+/* The agreement text: a readable box that scrolls on its own, so the sign
+   form stays in reach. Its HTML is lib/enterprise-agreement-text.ts. */
+.agreement-text {
+  max-height: 32rem;
+  overflow-y: auto;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 22px;
+  margin-bottom: 18px;
+  font-size: 0.95rem;
+}
+.agreement-text h1 {
+  font-size: 1.3rem;
+}
+.agreement-text h2 {
+  font-size: 1.05rem;
+  margin-top: 1.2em;
+}
+.agreement-text .sub,
+.agreement-text .small {
+  color: var(--text-dim);
+  font-size: 0.88rem;
+}
+.agreement-text .banner {
+  border-left: 3px solid var(--warn);
+  background: var(--warn-tint);
+  padding: 8px 12px;
+  margin: 12px 0;
+}
+.agreement-text table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 8px 0 12px;
+}
+.agreement-text td {
+  border: 1px solid var(--border);
+  padding: 6px 8px;
+  vertical-align: top;
+}
+.agreement-text td:first-child {
+  width: 34%;
+  font-weight: 600;
+}
+.agreement-text .sig td:first-child {
+  font-weight: normal;
+}
+.enterprise-plans {
+  border: 0;
+  padding: 0;
+  margin: 0 0 12px;
+}
+.enterprise-plans legend {
+  padding: 0;
+  margin-bottom: 6px;
+}
+/* A radio or checkbox before its text, inside a .form. */
+.form label.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-bottom: 8px;
+  color: var(--text);
+  font-weight: 400;
+  font-size: 0.95rem;
+}
+.form label.choice input {
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  padding: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+.enterprise-secret {
+  overflow-wrap: anywhere;
+}
+.table-scroll {
+  overflow-x: auto;
+}
+.enterprise-table {
+  border-collapse: collapse;
+  width: 100%;
+}
+.enterprise-table th,
+.enterprise-table td {
+  text-align: left;
+  padding: 6px 10px 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+/* The seat count field and its button on one line. */
+.form.enterprise-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.form.enterprise-inline input {
+  width: 8rem;
+}
+/* The buttons of an office whose Rename or Remove is open: they keep the
+   column's width. */
+.enterprise-row-actions-hidden {
+  visibility: hidden;
+}
+/* The rename form and the remove confirm, in a row under the office: they
+   take the row's width and do not size the columns. */
+.enterprise-under-row {
+  width: 0;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+/* An office's name field, in the row under the office. */
+.form.enterprise-inline input.enterprise-office-name {
+  width: min(16rem, 100%);
+}
+
+/* The enterprise sign-in card's three steps (app/enterprise/signin). */
+main .auth-steps {
+  margin: 0 auto 22px;
+  padding-left: 1.4em;
+  font-size: 0.9rem;
+  max-width: 22rem;
+}
+main .auth-steps li {
+  margin-bottom: 4px;
+}
+main .auth-sub:has(+ .auth-steps) {
+  margin-bottom: 12px;
+}

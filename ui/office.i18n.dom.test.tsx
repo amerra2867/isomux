@@ -1,0 +1,358 @@
+// S6 of the office i18n loop (internal-docs/i18n-loop.md): the office scene and
+// its labels, the task board, the apps page, the schedules page
+// and the numbers all render in the language the signed-in user is on.
+//
+// Every view here mounts DIRECTLY rather than through App: each takes its data
+// from the store, which ui/test-support/language-fixture.tsx seeds, so driving
+// App into each page would cost four more office renders for no extra evidence.
+// Every seeded list carries its `loaded` flag, or the view's own seed hook
+// fetches and the shim's answer overwrites the seeded rows (the S3 trap).
+
+import { afterAll, describe, expect, it } from "bun:test";
+import { setUpDomTestFile } from "./test-support/dom.ts";
+import {
+  SHIPPED_LANGUAGE_CODES,
+  translationsFrom,
+  translationsFor,
+} from "./test-support/i18n.ts";
+import { formatNumber } from "../shared/i18n/number.ts";
+import { scheduleText } from "../shared/i18n/schedule.ts";
+
+setUpDomTestFile();
+
+const { act, render } = await import("@testing-library/react");
+const { OfficeView } = await import("./office/OfficeView.tsx");
+const { TaskView } = await import("./components/TaskView.tsx");
+const { AppsView } = await import("./components/AppsView.tsx");
+const { CronjobsView } = await import("./components/CronjobsView.tsx");
+const { ContextBattery } = await import("./log-view/ContextBattery.tsx");
+const { GhostTag } = await import("./office/Ghost.tsx");
+const { onLanguage } = await import("./test-support/language-fixture.tsx");
+const { setApiShim } = await import("./api.ts");
+const { createElement } = await import("react");
+
+type View = ReturnType<typeof render>;
+type Language = "ca" | "es" | null;
+type AgentInfo = import("../shared/types.ts").AgentInfo;
+type CronjobListWire = import("../shared/types.ts").CronjobListWire;
+
+// The pages fetch on mount. An empty answer keeps every list empty, which is
+// the state whose words this file reads; the seeded `loaded` flags are what
+// stop the answer from mattering.
+setApiShim(async () => ({}));
+afterAll(() => setApiShim(null));
+
+const ROOM = {
+  id: "r1",
+  name: "Sala Nord",
+  prompt: null,
+  canCloseWhenEmpty: true,
+};
+
+// One agent, parked on a permission prompt, at desk 0 of the shown room: that
+// is what puts the nameplate badge on the floor.
+const AGENT = {
+  id: "a1",
+  name: "Tester",
+  desk: 0,
+  roomId: ROOM.id,
+  cwd: "~",
+  state: "idle",
+  agentType: "claude",
+  modelFamily: "opus",
+  topic: null,
+  queue: [],
+  pendingPrompt: "permission",
+  contextUsage: null,
+  outfit: {
+    color: "#4A90D9",
+    hair: "#222",
+    hairStyle: "short",
+    skin: "#FFD5B8",
+    beard: "none",
+    accessory: "none",
+    hat: "none",
+  },
+} as unknown as AgentInfo;
+
+const SCENE_STATE = {
+  agents: [AGENT],
+  rooms: [ROOM],
+  currentRoomId: ROOM.id,
+  hasReceivedInitialState: true,
+  connected: true,
+};
+
+const noop = () => {};
+
+const officeView = (language: Language) =>
+  onLanguage(
+    language,
+    createElement(OfficeView, {
+      onSpawn: noop,
+      onContextMenu: noop,
+      onOpenSettings: noop,
+      onEditOfficePrompt: noop,
+      onOpenThemePicker: noop,
+      onOpenTasks: noop,
+      onOpenCronjobs: noop,
+      onOpenApps: noop,
+      onOpenUpdate: noop,
+    }),
+    SCENE_STATE,
+  );
+
+const taskView = (language: Language) =>
+  onLanguage(language, createElement(TaskView, { onClose: noop }), {
+    rooms: [ROOM],
+    currentRoomId: ROOM.id,
+    hasReceivedInitialState: true,
+    tasksLoaded: true,
+  });
+
+const appsView = (language: Language) =>
+  onLanguage(language, createElement(AppsView, { onClose: noop }), {
+    hasReceivedInitialState: true,
+    appsLoaded: true,
+  });
+
+const cronjobsView = (language: Language, cronjobs: CronjobListWire[] = []) =>
+  onLanguage(language, createElement(CronjobsView, { onClose: noop }), {
+    hasReceivedInitialState: true,
+    cronjobs,
+    cronjobsLoaded: true,
+    cronjobRunsLoaded: true,
+  });
+
+// One enabled weekly job whose next run is 20 s away: 20 s rounds to zero
+// minutes, which is the branch with no Intl reading, and Monday is the
+// weekday whose name differs in all three languages.
+const CRONJOB = {
+  id: "c1",
+  name: "Nightly",
+  schedule: { type: "weekly", weekday: 1, hour: 17, minute: 30 },
+  prompt: "go",
+  cwd: "~",
+  agentType: "claude",
+  modelFamily: "opus",
+  effort: "medium",
+  permissionMode: "bypassPermissions",
+  enabled: true,
+  createdBy: "Tester",
+  userId: "u1",
+  username: "Tester",
+  createdAt: 0,
+  lastFireAt: null,
+  nextFireAt: Date.now() + 20_000,
+  canManage: true,
+} as unknown as CronjobListWire;
+
+// 12345 of 200000 tokens: five digits, so the grouping mark shows.
+const battery = (language: Language) =>
+  onLanguage(
+    language,
+    createElement(ContextBattery, {
+      usage: {
+        model: "opus",
+        totalTokens: 12345,
+        maxTokens: 200000,
+        percentage: 6.2,
+        sampledAtMs: 1,
+      },
+    }),
+    { hasReceivedInitialState: true },
+  );
+
+// One anchor per surface, each a string only that surface shows.
+const ANCHOR = {
+  newRoomDoor: translationsFor("office.newRoom.door"),
+  // The room tab bar's add-room control.
+  newRoom: translationsFor("office.tabs.newRoom"),
+  // The scene's zoom control.
+  zoomIn: translationsFor("office.zoom.inShortcut"),
+  // The nameplate badge on an agent parked for an answer, which is the word
+  // ui/pending-prompt.ts now supplies as a key.
+  badge: translationsFor("office.pendingPrompt.permission"),
+  // The task board's empty table.
+  noTasks: translationsFor("tasks.empty"),
+  // Its quick-add field, which proves the board's chrome and not just a cell.
+  quickAdd: translationsFor("tasks.quickAdd"),
+  // The apps page.
+  noApps: translationsFor("apps.empty"),
+  // The schedules page, which opens on its runs tab. Its schedules tab holds
+  // the other empty state; this is the one the page shows on mount.
+  noSchedules: translationsFor("schedules.empty"),
+  // The schedules tab's own control, which is how the test reaches the table.
+  schedulesTab: translationsFor("schedules.tab.cronjobs"),
+  // A weekly schedule read through shared/i18n/schedule.ts: the sentence is a
+  // catalog key and the weekday comes from Intl, not from a hand-written table.
+  weeklySchedule: translationsFrom(({ language, t }) =>
+    scheduleText(language, t, {
+      type: "weekly",
+      weekday: 1,
+      hour: 17,
+      minute: 30,
+    }),
+  ),
+  // The next-run cell under a minute out. Intl has no reading for it, so the
+  // caller passes the code fragment "<1m" INTO a catalog sentence - which is
+  // what keeps the angle bracket out of the catalog (ruling 19).
+  nextRunSoon: translationsFor("schedules.nextRunIn", { duration: "<1m" }),
+  // The context battery's reading, by the button's title. It carries the
+  // formatted token counts, so it is also where the number reaches the DOM.
+  batteryDetail: translationsFrom(({ language, t }) =>
+    t("contextBattery.detail", {
+      tokens: formatNumber(language, 12345),
+      maxTokens: formatNumber(language, 200000),
+      remaining: 94,
+    }),
+  ),
+} as const;
+
+// The grouping mark of each language, which es and ca share - so this is
+// evidence about formatNumber, not about which language rendered.
+const GROUPED = Object.fromEntries(
+  SHIPPED_LANGUAGE_CODES.map((code) => [code, formatNumber(code, 12345)]),
+) as Record<(typeof SHIPPED_LANGUAGE_CODES)[number], string>;
+
+const shows = (view: View, text: string) =>
+  expect(view.queryAllByText(text).length, text).toBeGreaterThan(0);
+const titled = (view: View, text: string) =>
+  expect(
+    view.container.querySelectorAll(`[title="${text}"]`).length,
+    text,
+  ).toBeGreaterThan(0);
+
+describe("the anchors", () => {
+  it("resolves each catalog anchor in every shipped language", () => {
+    for (const [name, anchor] of Object.entries(ANCHOR)) {
+      expect(Object.keys(anchor).sort(), name).toEqual(
+        [...SHIPPED_LANGUAGE_CODES].sort(),
+      );
+      expect(new Set(Object.values(anchor)).size, name).toBe(
+        SHIPPED_LANGUAGE_CODES.length,
+      );
+    }
+  });
+});
+
+describe("the office scene", () => {
+  it("marks the ghost tag and desk name as translation-excluded data", () => {
+    const ghost = render(
+      createElement(GhostTag, {
+        left: 0,
+        top: 50,
+        size: 30,
+        variant: "classic",
+        color: "#fff",
+        username: "Nil",
+        device: "Phone",
+        userId: "u1",
+        dimmed: false,
+      }),
+    );
+    const ghostName = ghost.getByText("Nil (Phone)").closest(".notranslate");
+    expect(ghostName?.getAttribute("translate")).toBe("no");
+    ghost.unmount();
+
+    const office = render(officeView(null));
+    const deskName = office.getByText("Tester").closest(".notranslate");
+    expect(deskName?.getAttribute("translate")).toBe("no");
+    office.unmount();
+  });
+
+  it("reads Catalan on ca, then Spanish, then the English of a user who never chose", () => {
+    const view = render(officeView("ca"));
+    titled(view, ANCHOR.newRoom.ca);
+    shows(view, ANCHOR.newRoomDoor.ca);
+    titled(view, ANCHOR.zoomIn.ca);
+    shows(view, ANCHOR.badge.ca);
+    expect(view.queryByText(ANCHOR.badge.en)).toBeNull();
+
+    view.rerender(officeView("es"));
+    titled(view, ANCHOR.newRoom.es);
+    shows(view, ANCHOR.newRoomDoor.es);
+    titled(view, ANCHOR.zoomIn.es);
+    shows(view, ANCHOR.badge.es);
+    expect(view.queryByText(ANCHOR.badge.ca)).toBeNull();
+
+    view.rerender(officeView(null));
+    titled(view, ANCHOR.newRoom.en);
+    shows(view, ANCHOR.newRoomDoor.en);
+    titled(view, ANCHOR.zoomIn.en);
+    shows(view, ANCHOR.badge.en);
+    view.unmount();
+  });
+});
+
+describe("the pages", () => {
+  it("read the language on the task board, the apps page and the schedules page", () => {
+    const tasks = render(taskView("ca"));
+    shows(tasks, ANCHOR.noTasks.ca);
+    expect(
+      tasks.queryByPlaceholderText(ANCHOR.quickAdd.ca),
+      "quick add",
+    ).not.toBeNull();
+    tasks.rerender(taskView("es"));
+    shows(tasks, ANCHOR.noTasks.es);
+    expect(tasks.queryByPlaceholderText(ANCHOR.quickAdd.es)).not.toBeNull();
+    tasks.rerender(taskView(null));
+    shows(tasks, ANCHOR.noTasks.en);
+    expect(tasks.queryByPlaceholderText(ANCHOR.quickAdd.en)).not.toBeNull();
+    tasks.unmount();
+
+    const apps = render(appsView("ca"));
+    shows(apps, ANCHOR.noApps.ca);
+    apps.rerender(appsView("es"));
+    shows(apps, ANCHOR.noApps.es);
+    apps.rerender(appsView(null));
+    shows(apps, ANCHOR.noApps.en);
+    apps.unmount();
+
+    const schedules = render(cronjobsView("ca"));
+    shows(schedules, ANCHOR.noSchedules.ca);
+    schedules.rerender(cronjobsView("es"));
+    shows(schedules, ANCHOR.noSchedules.es);
+    schedules.rerender(cronjobsView(null));
+    shows(schedules, ANCHOR.noSchedules.en);
+    schedules.unmount();
+  });
+});
+
+describe("a number", () => {
+  it("carries the reader's grouping mark all the way into the DOM", () => {
+    for (const language of ["ca", "es", null] as const) {
+      const code = language ?? "en";
+      const view = render(battery(language));
+      titled(view, ANCHOR.batteryDetail[code]);
+      expect(view.container.innerHTML, code).toContain(GROUPED[code]);
+      view.unmount();
+    }
+  });
+});
+
+// The schedules TAB, which the page opens on. Its two cells are the
+// repairs the PM ruled into S6 on Reviewer 2's escalation (2026-09-06): the
+// schedule sentence, which used to come from a hand-written weekday table, and
+// the next-run reading under a minute, whose "<1m" now reaches a catalog
+// sentence as a value instead of living inside one.
+describe("a schedules row", () => {
+  const openSchedulesTab = (view: View, tabLabel: string) => {
+    const tab = [...view.container.querySelectorAll("button")].find(
+      (b) => b.textContent === tabLabel,
+    );
+    expect(tab, tabLabel).toBeDefined();
+    act(() => tab!.click());
+  };
+
+  it("reads its schedule and its next run in the reader's language", () => {
+    for (const language of ["ca", "es", null] as const) {
+      const code = language ?? "en";
+      const view = render(cronjobsView(language, [CRONJOB]));
+      openSchedulesTab(view, ANCHOR.schedulesTab[code]);
+      shows(view, ANCHOR.weeklySchedule[code]);
+      shows(view, ANCHOR.nextRunSoon[code]);
+      view.unmount();
+    }
+  });
+});

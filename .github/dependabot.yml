@@ -1,0 +1,21 @@
+---
+version: 2
+updates:
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    # One weekly PR for all version updates; security updates stay separate
+    # (a group applies to version updates unless it says applies-to).
+    groups:
+      bun:
+        patterns:
+          - "*"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7

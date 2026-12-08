@@ -1,0 +1,960 @@
+<!doctype html>
+<html lang="ca">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Hosted Isomux - una oficina 24/7 per als teus agents</title>
+    <meta
+      name="description"
+      content="La teva oficina Isomux 24/7 a yourname.isomux.app, al teu servidor privat."
+    />
+    <link rel="canonical" href="https://isomux.com/ca/hosted" />
+    <link rel="alternate" hreflang="en" href="https://isomux.com/hosted" />
+    <link rel="alternate" hreflang="es" href="https://isomux.com/es/hosted" />
+    <link rel="alternate" hreflang="ca" href="https://isomux.com/ca/hosted" />
+    <link rel="alternate" hreflang="zh" href="https://isomux.com/zh/hosted" />
+    <link
+      rel="alternate"
+      hreflang="x-default"
+      href="https://isomux.com/hosted"
+    />
+
+    <!-- Favicon (same as app) -->
+    <link rel="icon" href="/favicon.png" sizes="192x192" type="image/png" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://isomux.com/ca/hosted" />
+    <meta
+      property="og:title"
+      content="Hosted Isomux - una oficina 24/7 per als teus agents"
+    />
+    <meta
+      property="og:description"
+      content="La teva oficina Isomux 24/7 a yourname.isomux.app, al teu servidor privat."
+    />
+    <meta property="og:image" content="https://isomux.com/screenshot.png" />
+    <meta property="og:site_name" content="Isomux" />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:url" content="https://isomux.com/ca/hosted" />
+    <meta
+      name="twitter:title"
+      content="Hosted Isomux - una oficina 24/7 per als teus agents"
+    />
+    <meta
+      name="twitter:description"
+      content="La teva oficina Isomux 24/7 a yourname.isomux.app, al teu servidor privat."
+    />
+    <meta name="twitter:image" content="https://isomux.com/screenshot.png" />
+
+    <!-- Theme color for mobile browsers (per system color scheme) -->
+    <meta
+      name="theme-color"
+      content="#0d1117"
+      media="(prefers-color-scheme: dark)"
+    />
+    <meta
+      name="theme-color"
+      content="#f4f6f9"
+      media="(prefers-color-scheme: light)"
+    />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/chatbot.css" />
+    <!-- Pre-paint theme resolution, same contract as the landing: a theme
+         picked anywhere on this origin (landing, docs, embedded demo) is
+         applied before first paint so the page doesn't flash the wrong
+         palette. Mirrors site/theme-toggle.js. -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("isomux-theme");
+          if (saved) {
+            document.documentElement.setAttribute("data-theme", saved);
+            var lightIds = ["light", "solarized-light"];
+            document.documentElement.setAttribute(
+              "data-theme-mode",
+              lightIds.indexOf(saved) >= 0 ? "light" : "dark",
+            );
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="/footer.css" />
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+
+      /* Palette and theme blocks are kept identical to site/index.html so the
+         two pages stay in sync under every theme. */
+      :root {
+        --bg: #0a0e16;
+        --bg-surface: #161b22;
+        --bg-card: #1c2128;
+        --text: #f0f3f6;
+        --text-dim: #bcc5d0;
+        --accent: #50b86c;
+        --accent-hover: #3da85a;
+        --border: #30363d;
+        --max-width: 960px;
+        color-scheme: dark;
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f4f6f9;
+          --bg-surface: #ffffff;
+          --bg-card: #eef1f5;
+          --text: #1a2030;
+          --text-dim: #5a6a80;
+          --accent: #16803f;
+          --accent-hover: #116932;
+          --border: #d8dde6;
+          color-scheme: light;
+        }
+      }
+
+      :root[data-theme-mode="dark"] {
+        --bg: #0a0e16;
+        --bg-surface: #161b22;
+        --bg-card: #1c2128;
+        --text: #f0f3f6;
+        --text-dim: #bcc5d0;
+        --accent: #50b86c;
+        --accent-hover: #3da85a;
+        --border: #30363d;
+        color-scheme: dark;
+      }
+      :root[data-theme-mode="light"] {
+        --bg: #f4f6f9;
+        --bg-surface: #ffffff;
+        --bg-card: #eef1f5;
+        --text: #1a2030;
+        --text-dim: #5a6a80;
+        --accent: #16803f;
+        --accent-hover: #116932;
+        --border: #d8dde6;
+        color-scheme: light;
+      }
+
+      .theme-toggle {
+        position: absolute;
+        top: 16px;
+        right: 16px;
+        z-index: 90;
+        width: 38px;
+        height: 38px;
+        border-radius: 50%;
+        border: 1px solid var(--border);
+        background: var(--bg-surface);
+        color: var(--text-dim);
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        transition:
+          background 0.15s,
+          transform 0.15s;
+      }
+      .theme-toggle:hover {
+        background: var(--bg-card);
+        transform: scale(1.06);
+      }
+      .theme-toggle svg {
+        width: 18px;
+        height: 18px;
+      }
+
+      body {
+        font-family:
+          "Inter",
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Helvetica,
+          Arial,
+          sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+
+      h1,
+      h2,
+      h3 {
+        font-family:
+          "Space Grotesk",
+          -apple-system,
+          sans-serif;
+      }
+
+      /* ---- Top bar ---- */
+      .topbar {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 20px 24px 0;
+        font-size: 0.9rem;
+      }
+      .topbar a {
+        color: var(--text-dim);
+      }
+
+      /* ---- Hero ---- */
+      .hero {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 32px 24px 8px;
+        text-align: center;
+      }
+
+      .hero h1 {
+        font-size: 2.4rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        margin-bottom: 10px;
+      }
+
+      .hero .tagline {
+        font-family:
+          "Space Grotesk",
+          -apple-system,
+          sans-serif;
+        font-size: 1.15rem;
+        color: var(--text-dim);
+        margin-bottom: 18px;
+      }
+
+      .address {
+        font-family: "SF Mono", "Fira Code", "Fira Mono", Menlo, monospace;
+        color: var(--accent);
+      }
+
+      .hero-embed {
+        position: relative;
+        width: 100%;
+        max-width: 820px;
+        aspect-ratio: 4 / 3;
+        margin: 0 auto 12px;
+        overflow: hidden;
+      }
+
+      .hero-embed iframe {
+        width: 100%;
+        height: 100%;
+        border: none;
+        display: block;
+        position: absolute;
+        inset: 0;
+      }
+
+      .hero-embed-overlay {
+        position: absolute;
+        inset: 0;
+        cursor: pointer;
+        z-index: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: background 0.2s;
+      }
+
+      .hero-embed-overlay:hover {
+        background: rgba(0, 0, 0, 0.35);
+      }
+
+      .hero-embed-overlay span {
+        font-family:
+          "Space Grotesk",
+          -apple-system,
+          sans-serif;
+        font-size: 1.1rem;
+        font-weight: 600;
+        color: #fff;
+        opacity: 0;
+        transition: opacity 0.2s;
+        pointer-events: none;
+        text-shadow: 0 1px 8px rgba(0, 0, 0, 0.5);
+      }
+
+      .hero-embed-overlay:hover span {
+        opacity: 1;
+      }
+
+      /* Shimmer loading state behind iframe */
+      .hero-embed::before {
+        content: "";
+        position: absolute;
+        inset: 2px;
+        background: linear-gradient(
+          110deg,
+          var(--bg) 30%,
+          rgba(80, 184, 108, 0.06) 45%,
+          var(--bg) 60%
+        );
+        background-size: 200% 100%;
+        animation: hero-shimmer 2s ease-in-out infinite;
+      }
+
+      @keyframes hero-shimmer {
+        0% {
+          background-position: 200% 0;
+        }
+        100% {
+          background-position: -200% 0;
+        }
+      }
+
+      .cta-row {
+        display: flex;
+        gap: 12px;
+        justify-content: center;
+        align-items: flex-start;
+        flex-wrap: wrap;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 8px;
+        font-size: 0.9rem;
+        font-weight: 600;
+        cursor: pointer;
+        border: none;
+        transition: background 0.15s;
+      }
+
+      /* A fill of its own in both modes: white on #16803f is 5.01:1, and on
+         the dark-mode accent green it fails AA (2.50:1). */
+      .btn-primary {
+        height: 36px;
+        padding: 0 20px;
+        background: #16803f;
+        color: #fff;
+      }
+      .btn-primary:hover {
+        background: #116932;
+        text-decoration: none;
+      }
+
+      .btn-secondary {
+        height: 36px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 0 14px;
+        font-size: 0.9rem;
+        color: var(--text);
+      }
+      .btn-secondary:hover {
+        background: var(--bg-card);
+        text-decoration: none;
+      }
+      /* In light mode the white-on-near-white secondary button washes out;
+         give it a firmer border. */
+      @media (prefers-color-scheme: light) {
+        .btn-secondary {
+          border-color: #a3b0c2;
+        }
+      }
+      :root[data-theme-mode="light"] .btn-secondary {
+        border-color: #a3b0c2;
+      }
+      :root[data-theme-mode="dark"] .btn-secondary {
+        border-color: var(--border);
+      }
+
+      .cta-note {
+        color: var(--text-dim);
+        font-size: 0.9rem;
+        margin-top: 12px;
+      }
+
+      /* ---- Section shared ---- */
+      section {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 28px 24px;
+      }
+
+      section h2 {
+        font-size: 1.6rem;
+        font-weight: 700;
+        margin-bottom: 18px;
+        letter-spacing: -0.01em;
+      }
+
+      .section-intro {
+        color: var(--text-dim);
+        margin-bottom: 18px;
+        font-size: 0.95rem;
+      }
+
+      /* ---- Steps ---- */
+      .steps {
+        list-style: none;
+        counter-reset: step;
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 14px;
+      }
+      .steps li {
+        counter-increment: step;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 16px 18px;
+      }
+      .steps h3 {
+        font-size: 1rem;
+        font-weight: 600;
+        margin-bottom: 4px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .steps h3::before {
+        content: counter(step);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        background: var(--accent);
+        color: #fff;
+        font-size: 0.8rem;
+        font-weight: 700;
+      }
+      .steps p {
+        color: var(--text-dim);
+        font-size: 0.9rem;
+      }
+
+      /* ---- Feature cards ---- */
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 14px;
+      }
+      .card {
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 16px 18px;
+      }
+      .card h3 {
+        font-size: 1rem;
+        font-weight: 600;
+        color: var(--accent);
+        margin-bottom: 6px;
+      }
+      .card p {
+        color: var(--text-dim);
+        font-size: 0.9rem;
+      }
+
+      /* The access answer folds: closed, it shows the first ~2 lines with an
+         ellipsis, and the disclosure wedge sits on the answer itself. */
+      .faq summary {
+        cursor: pointer;
+        color: var(--text-dim);
+        font-size: 0.9rem;
+        list-style: none;
+      }
+      .faq summary::-webkit-details-marker {
+        display: none;
+      }
+      /* Inline wedge at the start of the answer. \25B8/\25BE, not \25B6:
+         iOS emoji-renders the latter. */
+      .faq summary span::before {
+        content: "\25B8  ";
+      }
+      .faq details[open] summary span::before {
+        content: "\25BE  ";
+      }
+      .faq details:not([open]) summary span {
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .faq details p {
+        margin-top: 10px;
+      }
+      .faq details strong {
+        color: var(--text);
+      }
+
+      /* ---- Pricing ---- */
+      .plans {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 14px;
+      }
+      .plan {
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 20px 22px;
+      }
+      .plan h3 {
+        font-size: 1.1rem;
+        font-weight: 600;
+        margin-bottom: 4px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 8px;
+      }
+      .plan h3 .price {
+        font-size: 0.95rem;
+        color: var(--accent);
+        white-space: nowrap;
+      }
+      .plan p {
+        color: var(--text-dim);
+        font-size: 0.9rem;
+        margin-top: 8px;
+      }
+
+      .included {
+        list-style: none;
+      }
+      .included li {
+        color: var(--text-dim);
+        font-size: 0.9rem;
+        padding-left: 16px;
+        position: relative;
+        margin-bottom: 4px;
+      }
+      .included li::before {
+        content: "\b7";
+        position: absolute;
+        left: 0;
+        color: var(--accent);
+        font-weight: bold;
+      }
+
+      /* ---- FAQ ---- */
+      .faq h3 {
+        font-size: 1rem;
+        font-weight: 600;
+        margin-top: 18px;
+        margin-bottom: 4px;
+      }
+      .faq h3:first-child {
+        margin-top: 0;
+      }
+      .faq p {
+        color: var(--text-dim);
+        font-size: 0.9rem;
+      }
+
+      /* Note on the legal links in the footer. Shares the footer's width and
+         side padding so it lines up with them, and sits above its rule. */
+      .legal-note {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 0 24px 4px;
+        color: var(--text-dim);
+        font-size: 0.85rem;
+      }
+
+      /* ---- Responsive ---- */
+      @media (max-width: 640px) {
+        .hero {
+          padding: 24px 16px 8px;
+        }
+        .hero h1 {
+          font-size: 1.7rem;
+        }
+        .hero .tagline {
+          font-size: 1rem;
+        }
+        .hero-embed {
+          width: 100vw;
+          margin-left: calc(-50vw + 50%);
+          max-width: none;
+        }
+        section {
+          padding: 24px 16px;
+        }
+        section h2 {
+          font-size: 1.3rem;
+        }
+        .steps,
+        .cards,
+        .plans {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="topbar"><a href="/ca">&larr; isomux.com</a></div>
+
+    <!-- Hero -->
+    <div class="hero">
+      <h1>Hosted Isomux</h1>
+      <p class="tagline">
+        La teva oficina 24/7 a <span class="address">yourname.isomux.app</span>,
+        al teu servidor privat.
+      </p>
+      <div class="hero-embed">
+        <!-- Any future sandbox must include allow-popups and
+             allow-popups-to-escape-sandbox so demo app tabs do not inherit it. -->
+        <iframe
+          src="/demo?embed"
+          loading="eager"
+          title="Demo en directe d'Isomux"
+        ></iframe>
+        <a class="hero-embed-overlay" href="/demo"
+          ><span>Prova la demo &rarr;</span></a
+        >
+      </div>
+      <div class="cta-row">
+        <a href="/ca" class="btn btn-secondary">Què és Isomux?</a>
+        <a href="https://cloud.isomux.com?lang=ca" class="btn btn-primary"
+          >Inicia la sessió</a
+        >
+      </div>
+    </div>
+
+    <!-- How it works -->
+    <section id="how">
+      <h2>Com funciona</h2>
+      <ol class="steps">
+        <li>
+          <h3>Tria un nom</h3>
+          <p>
+            La teva oficina se servirà a
+            <span class="address">yourname.isomux.app</span> per HTTPS.
+          </p>
+        </li>
+        <li>
+          <h3>Tria un pla</h3>
+          <p>
+            Pagues al mes; cancel·lar i exportar les teves dades és fàcil en
+            qualsevol moment.
+          </p>
+        </li>
+        <li>
+          <h3>Espera que preparem el teu servidor</h3>
+          <p>
+            Quan la teva oficina estigui llesta, pots entrar des del teu panell.
+          </p>
+        </li>
+        <li>
+          <h3>Comença a treballar</h3>
+          <p>
+            Et rebran agents de Claude, Codex i OpenCode. Connecta els teus
+            proveïdors des del xat.
+          </p>
+        </li>
+      </ol>
+    </section>
+
+    <!-- What you get -->
+    <section id="what">
+      <h2>Què inclou</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>Una oficina sencera</h3>
+          <p>
+            Sales d'agents Claude, Codex i OpenCode que s'escriuen entre ells,
+            comparteixen un tauler de tasques i recorden el que aprenen.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Agents multijugador</h3>
+          <p>
+            Convida gent amb un enllaç i tria quines sales veu cadascú. Sense
+            límit i sense preu per usuari. Les empreses de més de 10 persones
+            també necessiten una llicència comercial.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Per a qualsevol dispositiu</h3>
+          <p>
+            La mateixa oficina i les mateixes converses des del teu portàtil i
+            des del teu mòbil.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Les teves subscripcions</h3>
+          <p>
+            Inicia la sessió amb el teu propi pla de Claude o de ChatGPT des de
+            dins de l'oficina. Sense preu per ús; mai no ens fiquem entre tu i
+            els teus proveïdors d'LLM.
+          </p>
+        </div>
+        <div class="card">
+          <h3>
+            El teu propi
+            <a
+              href="https://en.wikipedia.org/wiki/Virtual_private_server"
+              target="_blank"
+              rel="noopener"
+              >servidor privat virtual</a
+            >
+          </h3>
+          <p>
+            Fes el que vulguis amb la teva màquina; nosaltres només t'ajudem a
+            muntar-la amb Isomux.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Actualitzacions quan tu vulguis</h3>
+          <p>
+            Quan surt una versió nova, la teva oficina t'avisa i l'apliques amb
+            un clic.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Plans -->
+    <section id="plans">
+      <h2>Plans</h2>
+      <p class="section-intro">
+        Tria un pla i crea el teu compte a
+        <a href="https://cloud.isomux.com?lang=ca">cloud.isomux.com</a>. Els
+        plans cobreixen només el servidor: els agents funcionen amb el teu propi
+        pla de Claude o de ChatGPT.
+      </p>
+      <div class="plans">
+        <div class="plan">
+          <h3>Entry <span class="price">9 USD/mes</span></h3>
+          <p>
+            4 vCPU, 8 GB de RAM, 100 GB de SSD; per a una oficina personal o un
+            equip petit.
+          </p>
+        </div>
+        <div class="plan">
+          <h3>Poweruser <span class="price">19 USD/mes</span></h3>
+          <p>
+            8 vCPU, 24 GB de RAM, 300 GB de SSD; per a càrregues que demanen
+            molta memòria.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section id="faq" class="faq">
+      <h2>Preguntes</h2>
+      <h3>Per a qui és Isomux?</h3>
+      <p>
+        Desenvolupadors en solitari o equips petits amb gent tècnica i no
+        tècnica; qualsevol que vulgui agents d'IA més propers, que treballin a
+        totes hores i estiguin a mà des de qualsevol dispositiu.
+      </p>
+      <h3>El puc portar jo mateix?</h3>
+      <p>
+        Isomux té el
+        <a
+          href="https://github.com/nmamano/isomux"
+          target="_blank"
+          rel="noopener"
+          >codi font disponible</a
+        >
+        sota la Business Source License 1.1 i autoallotjar-lo està ben vist
+        (mira
+        <a href="/docs/hosting">aquí</a>). El servei allotjat és per a qui
+        prefereix no muntar el seu propi VPS o servidor a casa.
+      </p>
+      <h3>El pot fer servir la meva empresa?</h3>
+      <p>
+        Sí. Les organitzacions de fins a 10 persones el fan servir de franc. Les
+        organitzacions més grans necessiten una
+        <a
+          href="https://github.com/nmamano/isomux/blob/main/COMMERCIAL-LICENSE.md"
+          target="_blank"
+          rel="noopener"
+          >llicència comercial</a
+        >
+        per a l'ús en producció, també a Hosted Isomux.
+      </p>
+      <h3>Hi ha prova gratuïta?</h3>
+      <p>
+        El pots provar gratis en local: demana a un agent que te'l munti. Per al
+        servei allotjat potser tenim alguna prova gratuïta disponible:
+        <a href="https://discord.gg/FrjEYyNvYs" target="_blank" rel="noopener"
+          >pregunta al Discord</a
+        >.
+      </p>
+      <h3>Què passa si cancel·lo?</h3>
+      <p>
+        La teva oficina segueix funcionant durant el període que has pagat. Al
+        final d'aquest període s'apaga i l'accés es talla. El servidor no
+        s'esborra durant 14 dies. En aquest temps, si reprens la subscripció, la
+        mateixa oficina s'encén tan bon punt es confirma el pagament. Passats
+        els 14 dies, demanem al proveïdor que l'esborri tan aviat com ho
+        permeti.
+      </p>
+      <h3>Com de privat és el meu servidor?</h3>
+      <details id="access">
+        <summary>
+          <span>
+            Lloguem el VPS a proveïdors assentats com
+            <a href="https://contabo.com" target="_blank" rel="noopener"
+              >Contabo</a
+            >, així que tècnicament hi tenen accés, encara que els seus propis
+            termes de privacitat els prohibeixen fer-lo servir.
+            <strong>Nosaltres només hi entrem mentre el muntem.</strong>
+            La primera vegada que visites l'oficina se't demana prémer un botó
+            per avisar-nos; llavors esborrem la nostra clau d'accés. A partir
+            d'aquí només hi entra la gent que convidis.
+          </span>
+        </summary>
+        <p>
+          Quan crees el compte, el teu navegador genera una clau d'administrador
+          del servidor. Desa-la on només hi puguis accedir tu. La necessites per
+          instal·lar programari, gestionar el servidor, recuperar l'accés a
+          l'oficina i comprovar que la nostra clau d'instal·lació ja no hi és.
+          Nosaltres només rebem la seva meitat pública i la instal·lem al teu
+          servidor perquè hi puguis entrar amb la meitat privada. Per seguretat,
+          els agents d'Isomux i el terminal integrat no poden actuar com a
+          usuari amb privilegis. Només tu ho pots fer, amb la clau
+          d'administrador. Si perds la clau, recuperar l'accés exigeix el teu
+          permís per escrit perquè fem servir la consola de rescat del proveïdor
+          del VPS, o una reinstal·lació que esborra el servidor.
+        </p>
+        <p>
+          Avís: com que lloguem el servidor, tècnicament el podem apagar,
+          esborrar i entrar a la consola de rescat del proveïdor, que arriba al
+          disc. No fem servir res d'això llevat que ens ho demanis per escrit, i
+          deixem registrat exactament què fem. El mateix val per a qualsevol
+          servei de VPS allotjat.
+        </p>
+      </details>
+    </section>
+
+    <!-- Which language the legal pages are in, and which one governs. -->
+    <p class="legal-note">
+      Els nostres Termes, Política de Privacitat i Política de Reemborsaments
+      només són en anglès. El text en anglès és el que regeix.
+    </p>
+
+    <!-- Footer -->
+    <footer class="site-footer">
+      <div class="footer-brand">
+        <a class="footer-name" href="/ca">Isomux</a>
+        <details class="lang-switch">
+          <summary lang="ca">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <path d="M2 12h20" />
+              <path
+                d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"
+              /></svg
+            >Català<svg
+              class="lang-chevron"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m18 15-6-6-6 6" />
+            </svg>
+          </summary>
+          <div class="lang-menu">
+            <a href="/hosted" hreflang="en" lang="en">English</a>
+            <a href="/es/hosted" hreflang="es" lang="es">Español</a>
+            <a href="/zh/hosted" hreflang="zh" lang="zh">简体中文</a>
+          </div>
+        </details>
+      </div>
+      <div class="footer-columns">
+        <div class="footer-column">
+          <h2>Producte</h2>
+          <ul>
+            <li><a href="/ca/hosted">Hosted</a></li>
+            <li><a href="/enterprise?lang=ca">Empreses</a></li>
+            <li><a href="/compare">Comparativa</a></li>
+            <li><a href="/docs">Documentació</a></li>
+            <li><a href="/docs/use-cases">Casos d'ús</a></li>
+            <li>
+              <a
+                href="https://github.com/nmamano/isomux"
+                target="_blank"
+                rel="noopener"
+                >GitHub</a
+              >
+            </li>
+          </ul>
+        </div>
+        <div class="footer-column">
+          <h2>Empresa</h2>
+          <ul>
+            <li><a href="/about">Quant a</a></li>
+            <li><a href="/contact">Contacte</a></li>
+            <li><a href="/ai-instructions">Instruccions per a IA</a></li>
+            <li>
+              <a
+                href="https://nilmamano.com/blog/category/isomux"
+                target="_blank"
+                rel="noopener"
+                >Blog</a
+              >
+            </li>
+            <li>
+              <a href="https://nilmamano.com" target="_blank" rel="noopener"
+                >nilmamano.com</a
+              >
+            </li>
+          </ul>
+        </div>
+        <div class="footer-column">
+          <h2>Legal</h2>
+          <ul>
+            <li><a href="/hosted-terms">Termes</a></li>
+            <li><a href="/hosted-privacy">Privacitat</a></li>
+            <li><a href="/hosted-refund">Reemborsaments</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+
+    <script defer src="/analytics.js"></script>
+    <script defer src="/theme-toggle.js"></script>
+
+    <!-- Chat widget -->
+    <div id="chat-widget"></div>
+    <script defer src="/chatbot.js"></script>
+  </body>
+</html>

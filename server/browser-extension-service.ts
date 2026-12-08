@@ -1,0 +1,452 @@
+import { recordAudit } from "./audit-store.ts";
+import manifest from "../browser-extension/manifest.json";
+import { browserDisplay } from "./browser-extension-display";
+import type { ServerWebSocket } from "bun";
+import {
+  BrowserExtensionBridge,
+  EXTENSION_MAX_BYTES,
+  browserCredentialHash,
+  type ExtensionConnection,
+} from "./browser-extension-bridge";
+import {
+  BrowserExtensionStore,
+  extensionOrigin,
+} from "./browser-extension-store";
+import {
+  BROWSER_EXTENSION_PROTOCOL,
+  CHROME_WEB_STORE_URL,
+  extensionOutdated,
+  fields,
+  validExtensionPackage,
+  type Fields,
+  type MemberBrowserStatus,
+} from "../shared/browser-extension-protocol";
+
+export interface ExtensionWsData {
+  kind: "extension";
+  origin: string;
+  connection?: ExtensionConnection;
+  deadline?: ReturnType<typeof setTimeout>;
+  heartbeat?: ReturnType<typeof setInterval>;
+  // The last message from the extension, of any kind: a sign of life.
+  lastSeen?: number;
+  // The code for the socket close that the connection's own close sends.
+  closeCode?: number;
+  credentialHash?: string;
+}
+export const EXTENSION_SOCKET_PATH = "/browser-extension/ws";
+export { EXTENSION_MAX_BYTES };
+
+// The host classifier runs first. This separate socket never uses office auth.
+// The Origin check only keeps web pages out: a page cannot send a
+// chrome-extension Origin, but any non-browser client can. The control is the
+// first frame's pairing code or credential (both 256 bits, see
+// browser-extension-store.ts). A wrong one closes the socket and leaves the
+// member's live code and connections alone.
+export function extensionUpgradeAllowed(
+  req: Request,
+  canonicalOrigin: string,
+): boolean {
+  const url = new URL(req.url);
+  const canonical = new URL(canonicalOrigin);
+  return (
+    req.method === "GET" &&
+    url.pathname === EXTENSION_SOCKET_PATH &&
+    !url.search &&
+    req.headers.get("host") === canonical.host &&
+    (canonical.protocol === "https:" ||
+      (canonical.protocol === "http:" &&
+        ["127.0.0.1", "localhost", "[::1]"].includes(canonical.hostname))) &&
+    extensionOrigin(req.headers.get("origin") ?? "")
+  );
+}
+
+export class BrowserExtensionService {
+  readonly bridge: BrowserExtensionBridge;
+  private sockets = new Set<ServerWebSocket<ExtensionWsData>>();
+  // The package each credential's extension reported in this server run; null
+  // when its hello had none (before 0.4.5). Read only for paired browsers.
+  private packages = new Map<string, string | null>();
+  // The credentials whose last hello in this server run said install store.
+  private storeInstalls = new Set<string>();
+  private readonly storeUrl: string | null;
+  constructor(
+    readonly store: BrowserExtensionStore,
+    private access: {
+      memberExists(member: string): boolean;
+      mayUse(member: string, agent: string): boolean;
+      mayReach?(member: string, agent: string): boolean;
+      managerOf?(agent: string): string | undefined;
+      memberName?(member: string): string;
+      agentName?(agent: string): string;
+      agents?(member: string): string[];
+      officeOrigins?(): string[];
+      // A member paired a browser (step asks, task c71cb60f).
+      paired?(member: string): void;
+      // The name of the agent's room, for the share picker.
+      agentRoom?(agent: string): string;
+      // Delivers a shared page to the agent as the member's message.
+      share?(
+        member: string,
+        agentId: string,
+        text: string,
+      ): Promise<{ ok: true } | { ok: false; code: string }>;
+    },
+    // Tests only: the store listing, which is CHROME_WEB_STORE_URL in
+    // production.
+    options: { storeUrl?: string | null } = {},
+  ) {
+    this.storeUrl =
+      options.storeUrl === undefined ? CHROME_WEB_STORE_URL : options.storeUrl;
+    this.bridge = new BrowserExtensionBridge({
+      memberForCredentialHash: (hash) => {
+        const member = store.memberForHash(hash);
+        return member && access.memberExists(member) ? member : undefined;
+      },
+      browserName: (hash) => store.browserForHash(hash)?.browser.name ?? "",
+      browserId: (hash) => store.browserForHash(hash)?.browser.id ?? "",
+      agents: (member) => access.agents?.(member) ?? [],
+      mayUse: (member, agent) => access.mayUse(member, agent),
+      mayReach: (member, agent) => !!access.mayReach?.(member, agent),
+      managerOf: (agent) => access.managerOf?.(agent),
+      officeOrigins: () => access.officeOrigins?.() ?? [],
+      storeUrl: this.storeUrl,
+      ...(access.agentRoom
+        ? { agentRoom: (agent: string) => access.agentRoom!(agent) }
+        : {}),
+      ...(access.share
+        ? {
+            // Audited without the page: the target is the agent.
+            share: async (member: string, agentId: string, text: string) => {
+              const result = await access.share!(member, agentId, text);
+              if (result.ok)
+                recordAudit({
+                  actor: {
+                    kind: "member",
+                    id: member,
+                    name: access.memberName?.(member) ?? member,
+                  },
+                  operation: "browserExtension.share",
+                  targets: [agentId],
+                  fields: [],
+                });
+              return result;
+            },
+          }
+        : {}),
+      ...(access.memberName && access.agentName
+        ? {
+            memberDisplay: (member: string) =>
+              browserDisplay(member, access.memberName!(member)),
+            agentDisplay: (agent: string) =>
+              browserDisplay(agent, access.agentName!(agent)),
+          }
+        : {}),
+    });
+  }
+  // Whose agents may open tabs in the browser, and the picked members when
+  // the member picked some.
+  private agentTabs(
+    hash: string,
+  ): Pick<MemberBrowserStatus["browsers"][number], "agentTabs" | "members"> {
+    const connection = this.bridge.forCredentialHash(hash);
+    const agentTabs = connection?.agentTabs ?? null;
+    if (agentTabs !== "members") return { agentTabs };
+    return {
+      agentTabs,
+      members: connection!.access.members.map((id) =>
+        browserDisplay(id, this.access.memberName?.(id) ?? id),
+      ),
+    };
+  }
+
+  status(member: string): MemberBrowserStatus {
+    const browsers = this.store.browsers(member).map((b) => {
+      const reported = this.packages.get(b.hash);
+      return {
+        id: b.id,
+        name: b.name,
+        pairedAt: b.pairedAt,
+        online: !!this.bridge.forCredentialHash(b.hash),
+        ...(reported === undefined ? {} : { package: reported }),
+        outdated: extensionOutdated(reported, manifest.version),
+        reloadable: this.reloadable(b.hash),
+        ...(this.storeInstalls.has(b.hash) ? { store: true } : {}),
+        ...this.agentTabs(b.hash),
+      };
+    });
+    return {
+      member: browserDisplay(
+        member,
+        this.access.memberName?.(member) ?? member,
+      ),
+      version: manifest.version,
+      ...(this.storeUrl ? { storeUrl: this.storeUrl } : {}),
+      paired: browsers.length > 0,
+      online: browsers.some((b) => b.online),
+      browsers,
+    };
+  }
+  // Online, with newer files on disk than the package of its hello.
+  private reloadable(hash: string): boolean {
+    const files = this.bridge.forCredentialHash(hash)?.files;
+    const running = this.packages.get(hash);
+    return !!files && !!running && extensionOutdated(running, files);
+  }
+  // Asks the member's browser to load the newer files on disk.
+  reload(
+    member: string,
+    browser: string,
+  ): "reloaded" | "browser_not_found" | "browser_offline" | "not_reloadable" {
+    const hash = this.store
+      .browsers(member)
+      .find((b) => b.id === browser)?.hash;
+    if (hash === undefined) return "browser_not_found";
+    const connection = this.bridge.forCredentialHash(hash);
+    if (!connection) return "browser_offline";
+    if (!this.reloadable(hash)) return "not_reloadable";
+    connection.reload();
+    return "reloaded";
+  }
+  // The member's paired browsers whose extension is out of date, and whether
+  // each is a store install; with online, only the connected ones.
+  outdatedBrowsers(
+    member: string,
+    online = false,
+  ): { name: string; store: boolean }[] {
+    return this.store
+      .browsers(member)
+      .filter(
+        (b) =>
+          extensionOutdated(this.packages.get(b.hash), manifest.version) &&
+          (!online || !!this.bridge.forCredentialHash(b.hash)),
+      )
+      .map((b) => ({ name: b.name, store: this.storeInstalls.has(b.hash) }));
+  }
+  // Ends the member's live connections, or only the one with this credential.
+  disconnect(
+    member: string,
+    terminal = false,
+    credentialHash?: string,
+    cause = "revoked",
+  ): void {
+    for (const ws of this.sockets) {
+      if (ws.data.connection?.memberId !== member) continue;
+      if (
+        credentialHash !== undefined &&
+        ws.data.credentialHash !== credentialHash
+      )
+        continue;
+      if (terminal) ws.send(JSON.stringify({ kind: "refused" }));
+      this.end(ws, cause, terminal ? 4003 : 1000);
+    }
+  }
+  revalidate(): void {
+    for (const ws of this.sockets) {
+      const connection = ws.data.connection;
+      if (!connection) continue;
+      if (!this.access.memberExists(connection.memberId))
+        this.disconnect(connection.memberId, true, undefined, "member_removed");
+      else connection.revalidate();
+    }
+  }
+  open(ws: ServerWebSocket<ExtensionWsData>): void {
+    this.sockets.add(ws);
+    ws.data.deadline = setTimeout(() => ws.close(1008), 5000);
+  }
+  message(ws: ServerWebSocket<ExtensionWsData>, data: string | Buffer): void {
+    const bytes = Buffer.byteLength(data);
+    const live = ws.data.connection;
+    let msg: Fields | undefined;
+    if (live) {
+      ws.data.lastSeen = Date.now();
+      // After the hello, a message the service cannot take ends this
+      // connection with a code the extension reconnects after. Refused and
+      // 4003 make it stop until the member pairs again (task f63edd81).
+      try {
+        msg = fields(JSON.parse(String(data)));
+      } catch {
+        this.end(ws, "bad_message", 1008, { bytes });
+        return;
+      }
+      if (msg.kind === "pong") return;
+      if (msg.kind !== "unpair") {
+        try {
+          if (bytes > EXTENSION_MAX_BYTES) live.receiveOversized(msg, bytes);
+          else live.receive(msg);
+        } catch {
+          this.end(ws, "receive_error", 1008, { bytes });
+        }
+        return;
+      }
+    }
+    try {
+      if (!live && bytes > 4096) throw new Error();
+      msg ??= fields(JSON.parse(String(data)));
+      if (!ws.data.connection) {
+        if (
+          msg.version !== BROWSER_EXTENSION_PROTOCOL ||
+          msg.kind !== "hello" ||
+          !extensionOrigin(ws.data.origin) ||
+          (msg.package !== undefined && !validExtensionPackage(msg.package))
+        )
+          throw new Error();
+        let credential: string;
+        if (typeof msg.code === "string" && msg.credential === undefined) {
+          const paired = this.store.redeem(msg.code, ws.data.origin, (member) =>
+            this.access.memberExists(member),
+          );
+          recordAudit({
+            actor: {
+              kind: "member",
+              id: paired.member,
+              name: this.access.memberName?.(paired.member) ?? paired.member,
+            },
+            operation: "browserExtension.pair",
+            targets: [paired.browser],
+            fields: [],
+          });
+          this.access.paired?.(paired.member);
+          credential = paired.credential;
+          ws.send(
+            JSON.stringify({
+              kind: "paired",
+              version: BROWSER_EXTENSION_PROTOCOL,
+              credential,
+            }),
+          );
+        } else if (
+          typeof msg.credential === "string" &&
+          msg.code === undefined &&
+          /^[A-Za-z0-9_-]{43}$/.test(msg.credential)
+        )
+          credential = msg.credential;
+        else throw new Error();
+        if (
+          !this.store.memberForHash(
+            browserCredentialHash(credential),
+            ws.data.origin,
+          )
+        )
+          throw new Error();
+        ws.data.connection = this.bridge.connect(credential, {
+          send: (value) => {
+            ws.send(JSON.stringify(value));
+          },
+          close: () => ws.close(ws.data.closeCode),
+        });
+        console.info(
+          "[browser-extension] " +
+            JSON.stringify({
+              reason: "connection_opened",
+              generation: ws.data.connection.generation,
+              auth: typeof msg.code === "string" ? "code" : "credential",
+              ...(validExtensionPackage(msg.package)
+                ? { package: msg.package }
+                : {}),
+            }),
+        );
+        ws.data.credentialHash = browserCredentialHash(credential);
+        ws.data.connection.extensionPackage = validExtensionPackage(msg.package)
+          ? msg.package
+          : null;
+        ws.data.connection.storeInstall = msg.install === "store";
+        this.packages.set(
+          ws.data.credentialHash,
+          ws.data.connection.extensionPackage,
+        );
+        // Any other install value is ignored: it only picks the update copy.
+        if (msg.install === "store")
+          this.storeInstalls.add(ws.data.credentialHash);
+        else this.storeInstalls.delete(ws.data.credentialHash);
+        clearTimeout(ws.data.deadline);
+        ws.data.lastSeen = Date.now();
+        ws.data.heartbeat = setInterval(() => this.heartbeat(ws), 15_000);
+        ws.data.heartbeat.unref?.();
+      } else if (msg.kind === "unpair") {
+        const connection = ws.data.connection;
+        if (
+          msg.generation !== connection.generation ||
+          this.bridge.forCredentialHash(ws.data.credentialHash!) !==
+            connection ||
+          !this.access.memberExists(connection.memberId) ||
+          this.store.memberForHash(ws.data.credentialHash!, ws.data.origin) !==
+            connection.memberId
+        )
+          throw new Error();
+        const browser = this.store.browserForHash(ws.data.credentialHash!)!;
+        this.store.revokeBrowser(connection.memberId, browser.browser.id);
+        recordAudit({
+          actor: {
+            kind: "member",
+            id: connection.memberId,
+            name:
+              this.access.memberName?.(connection.memberId) ??
+              connection.memberId,
+          },
+          operation: "browserExtension.unpair",
+          targets: [browser.browser.id],
+          fields: [],
+        });
+        ws.send(
+          JSON.stringify({
+            kind: "unpaired",
+            generation: connection.generation,
+          }),
+        );
+        connection.close("unpaired");
+      }
+    } catch {
+      ws.send(JSON.stringify({ kind: "refused" }));
+      this.end(ws, "refused", 4003);
+    }
+  }
+  // Ends the socket's connection with a logged cause, and the socket with
+  // code.
+  private end(
+    ws: ServerWebSocket<ExtensionWsData>,
+    cause: string,
+    code: number,
+    detail: Fields = {},
+  ): void {
+    ws.data.closeCode = code;
+    ws.data.connection?.close(cause, detail);
+    ws.close(code);
+  }
+  heartbeat(ws: ServerWebSocket<ExtensionWsData>): void {
+    this.revalidate();
+    if (!this.sockets.has(ws)) return;
+    const silent = Date.now() - ws.data.lastSeen!;
+    if (silent > 45_000) {
+      ws.data.connection?.close("pong_overdue", {
+        msSinceLastMessage: silent,
+      });
+      return;
+    }
+    ws.send(
+      JSON.stringify({
+        kind: "ping",
+        generation: ws.data.connection?.generation,
+      }),
+    );
+  }
+  close(
+    ws: ServerWebSocket<ExtensionWsData>,
+    code?: number,
+    reason?: string,
+  ): void {
+    clearTimeout(ws.data.deadline);
+    clearInterval(ws.data.heartbeat);
+    this.sockets.delete(ws);
+    ws.data.connection?.close("socket_closed", {
+      ...(code === undefined ? {} : { code }),
+      ...(reason ? { closeReason: reason.slice(0, 120) } : {}),
+    });
+  }
+  stop(): void {
+    for (const ws of [...this.sockets]) {
+      this.close(ws);
+      ws.close();
+    }
+  }
+}

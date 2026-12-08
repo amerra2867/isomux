@@ -1,0 +1,2089 @@
+import { redactLogEntry, redactSecretText } from "./log-redaction.ts";
+import { renderLogText, type LogPart } from "../shared/i18n/log-message.ts";
+import { translatorFor } from "../shared/i18n/translate.ts";
+import { SUPPORTED_LANGUAGES } from "../shared/languages.ts";
+import type { RoomPet } from "../shared/pets.ts";
+import type { RoomSkin } from "../shared/room-skins.ts";
+import type { RoomDecor } from "../shared/room-decor.ts";
+import type { AgentAccess } from "../shared/agent-access.ts";
+import { basename, join, dirname } from "path";
+import { STATE_ROOT } from "./config.ts";
+import { mimeTypeForFilename } from "./mime-types.ts";
+import {
+  TRANSCRIPT_SUFFIX,
+  inflateTranscript,
+  readTranscriptHeadSync,
+  readTranscriptSync,
+  resolveTranscript,
+  preSessionLogPath,
+  sessionIdOfTranscript,
+  type TranscriptFile,
+} from "./transcript-files.ts";
+import {
+  mkdirSync,
+  appendFileSync,
+  chmodSync,
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+} from "fs";
+import { createHash } from "crypto";
+import type {
+  AgentFailure,
+  AgentInfo,
+  Attachment,
+  BackgroundTask,
+  EffortLevel,
+  KilledAgentSummary,
+  LogEntry,
+  OfficeSettings,
+  ScheduledMessageEntry,
+} from "../shared/types.ts";
+import {
+  familyFromLegacyModel,
+  generateRoomId,
+  MAX_UPLOAD_BYTES,
+} from "../shared/types.ts";
+import { errMessage } from "../shared/errors.ts";
+import { normalizePublicOrigin } from "../shared/public-origin.ts";
+import { sessionMessagePreview } from "../shared/session-label.ts";
+import {
+  isProviderNotice,
+  storedSummary,
+  storedTopic,
+} from "./stored-session-text.ts";
+import { TRUSTED_PROXY_VALUES, type TrustedProxy } from "./proxy-trust.ts";
+import type { TurnInFlightRecord } from "./restart-wake.ts";
+import {
+  DEFAULT_MEMBER_SHARE,
+  validMemberShare,
+} from "../shared/member-usage-share.ts";
+
+const ISOMUX_DIR = STATE_ROOT;
+const LOGS_DIR = join(ISOMUX_DIR, "logs");
+const AGENTS_FILE = join(ISOMUX_DIR, "agents.json");
+const OFFICE_PROMPT_FILE = join(ISOMUX_DIR, "office-prompt.md");
+const OFFICE_CONFIG_FILE = join(ISOMUX_DIR, "office-config.json");
+const AGENT_HISTORY_FILE = join(ISOMUX_DIR, "agent-history.json");
+
+// Importing this module is side-effect-free: state directories are created
+// lazily by atomicWriteFileSync (and by the per-agent log/file writers below)
+// rather than at module load, so tests and other runtimes can import the
+// persistence API without touching the filesystem.
+
+// Atomic file write: write to a sibling .tmp file then rename. Renames are
+// atomic on the same filesystem, so a concurrent reader (notably the backup
+// tarball) sees either the previous contents or the new contents, never a
+// half-written file. JSONL appends are line-tolerant and skip this.
+// `mode`, when given, is applied to the TEMP file before the rename, so the
+// file is never readable at the ambient umask even for the instant between
+// creation and publication. It is chmod'd explicitly rather than passed to
+// writeFileSync because that option only takes effect when the file is
+// CREATED - a stale .tmp left by an interrupted write would otherwise keep its
+// old, laxer permissions.
+export function atomicWriteFileSync(
+  path: string,
+  data: string | Buffer,
+  mode?: number,
+) {
+  // Ensure the target directory exists. This is the single choke point for
+  // every top-level state-file write (agents/tasks/office config, users,
+  // invites/sessions, cronjob config), so creating dirname here is what lets
+  // this module import side-effect-free while still guaranteeing the directory
+  // exists on the first write. Recursive mkdir is a no-op once it exists.
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = path + ".tmp";
+  writeFileSync(tmp, data, mode !== undefined ? { mode } : undefined);
+  if (mode !== undefined) chmodSync(tmp, mode);
+  renameSync(tmp, path);
+}
+
+// Returned entries are owned by persistence and must remain immutable,
+// including their nested payloads. Managers reuse them for cache, events and
+// disk backfill. A memo miss only costs another scan.
+const preparedLogEntries = new WeakSet<LogEntry>();
+
+// Failure must not drop the entry or print the failed payload/exception.
+// A redacted message is kept only when no language's render of it shows a
+// secret shape (task c37a7365): a translated template can put a label
+// ("secret:") next to a value where English has none, and the UI would show
+// that render. The English content was redacted as a whole, so it stays.
+function messageCleanInEveryLanguage(message: unknown): boolean {
+  if (!Array.isArray(message)) return false;
+  return SUPPORTED_LANGUAGES.every(({ code }) => {
+    const text = renderLogText(translatorFor(code), message as LogPart[]);
+    return redactSecretText(text) === text;
+  });
+}
+
+// Every part list an entry stores goes through this one check: the entry's
+// `message` and the /help body's metadata.helpContentMessage. A list that
+// fails is dropped alone; the English text beside it stays.
+function dropUncleanMessages(entry: LogEntry): void {
+  if (entry.message && !messageCleanInEveryLanguage(entry.message))
+    delete entry.message;
+  const metadata = entry.metadata;
+  if (
+    metadata &&
+    Object.hasOwn(metadata, "helpContentMessage") &&
+    !messageCleanInEveryLanguage(metadata.helpContentMessage)
+  ) {
+    const { helpContentMessage: _dropped, ...rest } = metadata;
+    entry.metadata = rest;
+  }
+}
+
+export function prepareLogEntry(entry: LogEntry): LogEntry {
+  if (preparedLogEntries.has(entry)) return entry;
+  try {
+    // A fresh copy: the producer's entry stays unprepared.
+    const out = redactLogEntry(entry);
+    dropUncleanMessages(out);
+    preparedLogEntries.add(out);
+    return out;
+  } catch {
+    console.error(
+      "Log secret redaction failed; keeping original entry.",
+      entry.id,
+      entry.kind,
+    );
+    return entry;
+  }
+}
+
+export function appendLog(agentId: string, sessionId: string, entry: LogEntry) {
+  try {
+    appendLogOrThrow(agentId, sessionId, entry);
+  } catch (err) {
+    console.error("Failed to write log:", err);
+  }
+}
+
+// appendLog for a caller that must know the entry reached the transcript (a
+// member message the server acknowledges, task 51de8814). Throws when the
+// JSONL write fails; the first-user-message index is metadata, so its failure
+// is only logged.
+export function appendLogOrThrow(
+  agentId: string,
+  sessionId: string,
+  entry: LogEntry,
+) {
+  // Ephemeral entries (UI-only lines such as a permission prompt's fallback)
+  // must never reach disk - guarded here as defense-in-depth so future callers
+  // can't accidentally persist one by going through appendLog directly.
+  if (entry.ephemeral) return;
+  entry = prepareLogEntry(entry);
+  const agentDir = join(LOGS_DIR, agentId);
+  mkdirSync(agentDir, { recursive: true });
+  // A compressed session goes back to plain before its next entry. When that
+  // fails this throws: a fresh .jsonl beside the .gz would hide the history.
+  inflateTranscript(agentDir, sessionId);
+  const logFile = join(agentDir, `${sessionId}${TRANSCRIPT_SUFFIX}`);
+  appendFileSync(logFile, JSON.stringify(entry) + "\n");
+  if (entry.kind === "user_message") {
+    try {
+      persistSessionFirstUserMessage(agentId, sessionId, entry.content);
+    } catch (err) {
+      console.error("Failed to write log:", err);
+    }
+  }
+}
+
+// The pre-session file (transcript-files.ts preSessionLogPath): the
+// non-ephemeral chat lines of an agent that has no session id yet.
+export function appendPreSessionLog(agentId: string, entry: LogEntry): void {
+  if (entry.ephemeral) return;
+  const agentDir = join(LOGS_DIR, agentId);
+  mkdirSync(agentDir, { recursive: true });
+  appendFileSync(
+    preSessionLogPath(agentDir),
+    JSON.stringify(prepareLogEntry(entry)) + "\n",
+  );
+}
+
+// Its entries, oldest first; [] when there is no file. A torn line is skipped.
+export function loadPreSessionLog(agentId: string): LogEntry[] {
+  let content: string;
+  try {
+    content = readFileSync(preSessionLogPath(join(LOGS_DIR, agentId)), "utf8");
+  } catch {
+    return [];
+  }
+  const out: LogEntry[] = [];
+  for (const line of content.split("\n")) {
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line) as LogEntry;
+      if (typeof entry?.id === "string") out.push(entry);
+    } catch {
+      // A torn line (a crash mid-append) costs only that line.
+    }
+  }
+  return out;
+}
+
+// Replaces the file with `entries` (ephemeral ones left out); an empty list
+// deletes it.
+export function writePreSessionLog(agentId: string, entries: LogEntry[]): void {
+  const path = preSessionLogPath(join(LOGS_DIR, agentId));
+  const kept = entries.filter((e) => !e.ephemeral);
+  if (kept.length === 0) {
+    rmSync(path, { force: true });
+    return;
+  }
+  atomicWriteFileSync(
+    path,
+    kept.map((e) => JSON.stringify(prepareLogEntry(e)) + "\n").join(""),
+  );
+}
+
+// The entries in one log line. A torn line - two entries written without the
+// newline between them (a full disk cut the write short), or a write cut in
+// half - holds the entries that are complete; the rest is dropped. One torn
+// entry must not cost the agent its whole transcript: the pre-session log
+// already skips a torn line, and the same rule belongs here.
+function logEntriesInLine(line: string): (LogEntry & { images?: string[] })[] {
+  const out: (LogEntry & { images?: string[] })[] = [];
+  let rest = line.trim();
+  if (!rest) return out;
+  for (;;) {
+    try {
+      const entry = JSON.parse(rest) as LogEntry & { images?: string[] };
+      if (entry && typeof entry.id === "string") out.push(entry);
+      return out;
+    } catch {
+      // Split at an object boundary: the head parses (two entries written
+      // without the newline between them), or the tail does (a write cut
+      // short before the newline).
+      let cut = -1;
+      for (let i = rest.indexOf("}{"); i !== -1; i = rest.indexOf("}{", i + 1)) {
+        try {
+          JSON.parse(rest.slice(0, i + 1));
+          cut = i + 1;
+          break;
+        } catch {
+          // Not that boundary.
+        }
+      }
+      if (cut === -1)
+        // The tail parses: the head was cut short (a write that ran out of
+        // disk) and the next entry followed it on the same line.
+        for (
+          let i = rest.indexOf('{"');
+          i !== -1;
+          i = rest.indexOf('{"', i + 1)
+        ) {
+          try {
+            JSON.parse(rest.slice(i));
+            cut = i;
+            break;
+          } catch {
+            // Not that boundary.
+          }
+        }
+      if (cut === -1) return out;
+      const head = rest.slice(0, cut);
+      if (head) {
+        try {
+          const entry = JSON.parse(head) as LogEntry & { images?: string[] };
+          if (entry && typeof entry.id === "string") out.push(entry);
+        } catch {
+          // The head is torn: it is dropped, and the tail is read.
+        }
+      }
+      rest = rest.slice(cut);
+    }
+  }
+}
+
+export function loadLog(agentId: string, sessionId: string): LogEntry[] {
+  try {
+    const logFile = resolveTranscript(join(LOGS_DIR, agentId), sessionId);
+    if (!logFile) return [];
+    const content = readTranscriptSync(logFile).trim();
+    if (!content) return [];
+    const out: LogEntry[] = [];
+    for (const line of content.split("\n")) {
+      for (const entry of logEntriesInLine(line)) {
+        if (entry.images && !entry.attachments) {
+          entry.attachments = entry.images.map((filename) => {
+            const mediaType = mimeTypeForFilename(filename);
+            return { filename, originalName: filename, mediaType, size: 0 };
+          });
+          delete entry.images;
+        }
+        out.push(entry);
+      }
+    }
+    return out;
+  } catch (err) {
+    console.error("Failed to load log:", err);
+    return [];
+  }
+}
+
+/**
+ * Load log entries for a session, including ancestor entries from forked-from sessions.
+ * Walks the forkedFrom chain in sessions.json: for each ancestor, loads entries before
+ * forkMessageId (the edited message). Concatenates oldest-ancestor-first, then the
+ * fork's own entries. This avoids duplicating log entries across JSONL files.
+ */
+export function loadLogWithAncestors(
+  agentId: string,
+  sessionId: string,
+): LogEntry[] {
+  const sessionsMap = loadSessionsMap(agentId);
+
+  // Build the ancestor chain: [oldest ancestor, ..., immediate parent, self]
+  const chain: { sessionId: string; forkMessageId?: string }[] = [];
+  let current: string | undefined = sessionId;
+  const visited = new Set<string>(); // guard against cycles
+  while (current) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    const meta: { forkedFrom?: string; forkMessageId?: string } | undefined =
+      sessionsMap[current];
+    chain.unshift({ sessionId: current, forkMessageId: meta?.forkMessageId });
+    current = meta?.forkedFrom;
+  }
+
+  const result: LogEntry[] = [];
+  for (let i = 0; i < chain.length; i++) {
+    const entries = loadLog(agentId, chain[i].sessionId);
+    if (i < chain.length - 1) {
+      // Ancestor: take entries before the fork point (the edited message)
+      const cutoffId = chain[i + 1].forkMessageId;
+      for (const entry of entries) {
+        if (entry.id === cutoffId) break;
+        result.push(entry);
+      }
+    } else {
+      // Self (leaf): take all entries
+      result.push(...entries);
+    }
+  }
+  return result;
+}
+
+// Per-session metadata storage: ~/.isomux/logs/<agentId>/sessions.json.
+// - `usage` holds current-run accumulated usage. Token fields are summed as
+//   each SDK `result` arrives (SDK reports tokens per-turn). `costUSD` is
+//   overwritten (SDK reports cost cumulative-per-process). On resume, the
+//   SDK's per-process counters restart, so this struct is rolled into
+//   `priorRunsUsage` and reset to zero.
+// - `priorRunsUsage` accumulates completed process-runs' final values.
+//   Session lifetime = priorRunsUsage + usage.
+// - `usageSnapshots` records cumulative usage after each turn, anchored to the
+//   id of the last log entry written at that moment. /isomux-usage walks the parent's
+//   log to find the snapshot at-or-before a fork point and subtracts it from
+//   the fork's own cumulative - exact fork accounting with no double-count.
+// - `forkBaseUsage` is the parent's cumulative-at-the-fork-point captured at
+//   fork creation (resolved via the snapshots above).
+type UsageSnapshot = { entryId: string; usage: PersistedUsage };
+type SessionsMap = Record<
+  string,
+  {
+    // Read through storedTopic: entries from older servers can hold "...",
+    // a blank string or a provider notice.
+    topic: string | null;
+    firstUserMessage?: string | null;
+    lastModified: number;
+    // The cwd this session runs in. Source of truth for per-session cwd; the
+    // agent's `cwd` field is a denormalized mirror of the *active* session's
+    // value (and the seed for the next new session). Absent on sessions
+    // persisted before this field existed - callers backfill from the agent
+    // cwd then (see getSessionCwd / ensureSessionCwd).
+    cwd?: string;
+    // Native Claude storage/auth root, fixed at session creation. Internal only.
+    claudeConfigDir?: string;
+    // The engine config this session runs under. Source of truth for
+    // per-session engine + model; the agent's own agentType/modelFamily/effort/
+    // permissionMode/codexSandbox fields are denormalized mirrors of the ACTIVE
+    // session's values. An agent's engine is therefore a projection of whichever
+    // session is live: resuming a session restores its stored engine, and a new
+    // conversation can target a different one. Absent on sessions persisted
+    // before per-session engine existed - callers fall back to the agent's
+    // current engine then (a pre-feature agent only ever ran one engine).
+    agentType?: AgentInfo["agentType"];
+    modelFamily?: AgentInfo["modelFamily"];
+    effort?: AgentInfo["effort"];
+    permissionMode?: AgentInfo["permissionMode"];
+    codexSandbox?: AgentInfo["codexSandbox"];
+    forkedFrom?: string;
+    forkMessageId?: string;
+    usage?: PersistedUsage;
+    priorRunsUsage?: PersistedUsage;
+    forkBaseUsage?: PersistedUsage;
+    usageSnapshots?: UsageSnapshot[];
+    lastAccountedUsageId?: string;
+    // The manager this session was born under, written only at a manager
+    // transfer (task 6a9deaba). Absent = born under the agent's current
+    // manager. `name` is a snapshot for a member who was deleted later.
+    manager?: { userId: string | null; name: string | null };
+    // The conversation summary (task ac41c60e): the paragraph, the id of the
+    // last log entry it covers, and the epoch ms of its last write. Read the
+    // paragraph through storedSummary.
+    summary?: string;
+    summaryThroughEntryId?: string;
+    summaryAt?: number;
+  }
+>;
+
+export function loadSessionsMap(agentId: string): SessionsMap {
+  try {
+    const filePath = join(LOGS_DIR, agentId, "sessions.json");
+    if (!existsSync(filePath)) return {};
+    return JSON.parse(readFileSync(filePath, "utf-8")) as SessionsMap;
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionsMap(agentId: string, map: SessionsMap) {
+  try {
+    const agentDir = join(LOGS_DIR, agentId);
+    mkdirSync(agentDir, { recursive: true });
+    atomicWriteFileSync(
+      join(agentDir, "sessions.json"),
+      JSON.stringify(map, null, 2),
+    );
+  } catch (err) {
+    console.error("Failed to save sessions map:", err);
+  }
+}
+
+function persistSessionFirstUserMessage(
+  agentId: string,
+  sessionId: string,
+  content: string,
+) {
+  const preview = sessionMessagePreview(content);
+  if (!preview) return;
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId];
+  if (existing?.firstUserMessage) return;
+  map[sessionId] = {
+    ...(existing ?? { topic: null, lastModified: 0 }),
+    firstUserMessage: preview,
+    lastModified: existing?.lastModified ?? Date.now(),
+  };
+  saveSessionsMap(agentId, map);
+}
+
+const LEGACY_SESSION_PREVIEW_BYTES = 64 * 1024;
+
+function readLegacySessionPreview(file: TranscriptFile): string | null {
+  try {
+    const head = readTranscriptHeadSync(file, LEGACY_SESSION_PREVIEW_BYTES);
+    for (const line of head.split("\n")) {
+      if (!line) continue;
+      try {
+        const entry = JSON.parse(line) as Partial<LogEntry>;
+        if (entry.kind === "user_message" && typeof entry.content === "string")
+          return sessionMessagePreview(entry.content);
+      } catch {}
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistSessionTopic(
+  agentId: string,
+  sessionId: string,
+  topic: string | null,
+) {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId];
+  map[sessionId] = {
+    ...existing,
+    topic,
+    lastModified: Date.now(),
+  };
+  saveSessionsMap(agentId, map);
+}
+
+// The stored summary and its marker, or null when the session has none. A
+// provider notice stored as the summary reads as none, with its marker, so the
+// next write covers the whole session again.
+export function loadSessionSummaryState(
+  agentId: string,
+  sessionId: string,
+): { summary?: string; throughEntryId?: string } | null {
+  const existing = loadSessionsMap(agentId)[sessionId];
+  if (
+    typeof existing?.summary === "string" &&
+    isProviderNotice(existing.summary)
+  )
+    return null;
+  const summary =
+    typeof existing?.summary === "string" ? existing.summary : undefined;
+  const throughEntryId =
+    typeof existing?.summaryThroughEntryId === "string"
+      ? existing.summaryThroughEntryId
+      : undefined;
+  if (summary === undefined && throughEntryId === undefined) return null;
+  return {
+    ...(summary !== undefined ? { summary } : {}),
+    ...(throughEntryId !== undefined ? { throughEntryId } : {}),
+  };
+}
+
+// Store a summary write. Keeps lastModified as it is, so a write never moves
+// a session in the resume picker or the logs index. Writes nothing and returns
+// false when the agent's log directory or the session's entry is gone.
+export function persistSessionSummary(
+  agentId: string,
+  sessionId: string,
+  write: { summary: string; throughEntryId: string; at: number },
+): boolean {
+  // saveSessionsMap creates the directory: a write that lands after the
+  // agent's logs are gone must not recreate them.
+  if (!existsSync(join(LOGS_DIR, agentId))) return false;
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId];
+  if (!existing) return false;
+  map[sessionId] = {
+    ...existing,
+    summary: write.summary,
+    summaryThroughEntryId: write.throughEntryId,
+    summaryAt: write.at,
+  };
+  saveSessionsMap(agentId, map);
+  return true;
+}
+
+// Persist the cwd a session runs in. Source of truth for per-session cwd; the
+// agent's mirror is updated separately by the caller. Merges into the existing
+// entry so topic/usage/fork fields aren't clobbered.
+export function persistSessionCwd(
+  agentId: string,
+  sessionId: string,
+  cwd: string,
+) {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId] ?? { topic: null, lastModified: 0 };
+  map[sessionId] = { ...existing, cwd, lastModified: Date.now() };
+  saveSessionsMap(agentId, map);
+}
+
+// Read a session's stored cwd. Returns null when the session has no recorded
+// cwd (legacy sessions persisted before per-session cwd, or sessions with no
+// metadata entry at all). Callers fall back to the agent's mirror cwd.
+export function getSessionCwd(
+  agentId: string,
+  sessionId: string,
+): string | null {
+  const map = loadSessionsMap(agentId);
+  return map[sessionId]?.cwd ?? null;
+}
+
+// Stamp a session's cwd only if it doesn't already have one, returning the
+// effective cwd. Backfills legacy sessions and records a fresh session's cwd at
+// birth without overwriting an existing value. `fallbackCwd` is the agent's
+// current mirror cwd. A pure backfill preserves the existing lastModified so it
+// doesn't reorder the resume picker; a brand-new entry stamps lastModified now.
+export function ensureSessionCwd(
+  agentId: string,
+  sessionId: string,
+  fallbackCwd: string,
+): string {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId];
+  if (existing?.cwd) return existing.cwd;
+  map[sessionId] = {
+    ...(existing ?? { topic: null, lastModified: 0 }),
+    cwd: fallbackCwd,
+    lastModified: existing?.lastModified ?? Date.now(),
+  };
+  saveSessionsMap(agentId, map);
+  return fallbackCwd;
+}
+
+// Stamp each listed session that has no manager yet with `manager`, creating
+// the entry when it is missing. Called at a manager transfer, before the
+// agent's fields change: every unstamped session was born under the manager
+// being replaced.
+export function stampSessionManagers(
+  agentId: string,
+  sessionIds: readonly string[],
+  manager: { userId: string | null; name: string | null },
+): void {
+  const map = loadSessionsMap(agentId);
+  let changed = false;
+  for (const sessionId of sessionIds) {
+    const existing = map[sessionId];
+    if (existing?.manager) continue;
+    map[sessionId] = {
+      ...(existing ?? { topic: null, lastModified: Date.now() }),
+      manager,
+    };
+    changed = true;
+  }
+  if (changed) saveSessionsMap(agentId, map);
+}
+
+// The manager a session was born under, or undefined when it was born under
+// the agent's current manager.
+export function getSessionManager(
+  agentId: string,
+  sessionId: string,
+): { userId: string | null; name: string | null } | undefined {
+  return loadSessionsMap(agentId)[sessionId]?.manager;
+}
+
+export function getSessionClaudeConfigDir(
+  agentId: string,
+  sessionId: string,
+): string | undefined {
+  return loadSessionsMap(agentId)[sessionId]?.claudeConfigDir;
+}
+
+export function ensureSessionClaudeConfigDir(
+  agentId: string,
+  sessionId: string,
+  root: string,
+): string {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId];
+  if (existing?.claudeConfigDir) return existing.claudeConfigDir;
+  map[sessionId] = {
+    ...(existing ?? { topic: null, lastModified: Date.now() }),
+    claudeConfigDir: root,
+  };
+  saveSessionsMap(agentId, map);
+  return root;
+}
+
+// A conversation moved to another account folder
+// (server/session-account-move.ts) or to a member's agent space
+// (server/member-move.ts): its pin follows it. Null removes the pin (the
+// undo of a move that found no pin).
+export function setSessionClaudeConfigDir(
+  agentId: string,
+  sessionId: string,
+  root: string | null,
+): void {
+  const map = loadSessionsMap(agentId);
+  const entry = {
+    ...(map[sessionId] ?? { topic: null, lastModified: Date.now() }),
+  };
+  if (root === null) delete entry.claudeConfigDir;
+  else entry.claudeConfigDir = root;
+  map[sessionId] = entry;
+  saveSessionsMap(agentId, map);
+}
+
+// The engine config a session runs under. Mirrors the per-session cwd model:
+// stored in sessions.json, with the agent's own fields as a denormalized mirror
+// of the active session's values.
+export type SessionEngineConfig = {
+  agentType: AgentInfo["agentType"];
+  modelFamily: AgentInfo["modelFamily"];
+  effort: AgentInfo["effort"];
+  permissionMode: AgentInfo["permissionMode"];
+  codexSandbox: AgentInfo["codexSandbox"];
+};
+
+// Read a session's stored engine config. Returns null for an unknown session and
+// leaves individual fields undefined for a legacy session that predates
+// per-session engine - `agentType` undefined is the sentinel callers check.
+export function getSessionEngineConfig(
+  agentId: string,
+  sessionId: string,
+): Partial<SessionEngineConfig> | null {
+  const map = loadSessionsMap(agentId);
+  const e = map[sessionId];
+  if (!e) return null;
+  return {
+    agentType: e.agentType,
+    modelFamily: e.modelFamily,
+    effort: e.effort,
+    permissionMode: e.permissionMode,
+    codexSandbox: e.codexSandbox,
+  };
+}
+
+// Overwrite a session's stored engine config to match the agent's current
+// values. Unlike ensureSessionCwd this is a deliberate overwrite, not a
+// backfill: it's called at every session bootstrap (system_init) and after
+// every settings swap that keeps the session (a backend can report system_init
+// only at its first send). This keeps the active session's stored config in
+// lockstep with the live agent - so a later resume restores the session's
+// current settings. Does not touch lastModified, so it never reorders the
+// resume picker.
+export function stampSessionEngineConfig(
+  agentId: string,
+  sessionId: string,
+  cfg: SessionEngineConfig,
+) {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId] ?? { topic: null, lastModified: 0 };
+  map[sessionId] = {
+    ...existing,
+    agentType: cfg.agentType,
+    modelFamily: cfg.modelFamily,
+    effort: cfg.effort,
+    permissionMode: cfg.permissionMode,
+    codexSandbox: cfg.codexSandbox,
+  };
+  saveSessionsMap(agentId, map);
+}
+
+// One-time backfill: stamp the agent's CURRENT engine config onto every session
+// that predates per-session engine (no stored agentType). Called at agent
+// load/revive, BEFORE the agent can switch engines - at that moment the agent's
+// engine is exactly the engine every existing session ran under, so this tags
+// legacy sessions correctly by construction. Without it a legacy session would
+// stay engine-less, and after the agent later switched engines, resuming it
+// wouldn't flip back: createSession would dispatch the wrong backend (e.g. open
+// a Claude .jsonl as a Codex rollout) and the user could never re-enter that
+// conversation. Idempotent - only touches entries missing agentType, never bumps
+// lastModified.
+export function backfillSessionEngineConfigs(
+  agentId: string,
+  cfg: SessionEngineConfig,
+) {
+  const map = loadSessionsMap(agentId);
+  let changed = false;
+  for (const sid of Object.keys(map)) {
+    const e = map[sid];
+    if (e.agentType) continue;
+    map[sid] = {
+      ...e,
+      agentType: cfg.agentType,
+      modelFamily: cfg.modelFamily,
+      effort: cfg.effort,
+      permissionMode: cfg.permissionMode,
+      codexSandbox: cfg.codexSandbox,
+    };
+    changed = true;
+  }
+  if (changed) saveSessionsMap(agentId, map);
+}
+
+export function persistSessionFork(
+  agentId: string,
+  sessionId: string,
+  forkedFrom: string,
+  forkMessageId: string,
+  topic: string | null,
+  // The cwd the new (forked) session runs in - inherited from the active
+  // session's cwd at fork time, so a fork keeps working in the same directory.
+  cwd: string,
+  forkBaseUsage?: PersistedUsage,
+) {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId] ?? { topic: null, lastModified: 0 };
+  map[sessionId] = {
+    ...existing,
+    topic,
+    cwd,
+    lastModified: Date.now(),
+    forkedFrom,
+    forkMessageId,
+    ...(forkBaseUsage ? { forkBaseUsage } : {}),
+  };
+  saveSessionsMap(agentId, map);
+}
+
+// Accumulate a turn's usage into the session's current-run bucket. Token
+// fields are summed; cumulative cost overwrites, while costMode:"turn" adds.
+// The latest usageId deduplicates both tokens and cost for turn-mode events.
+// Returns the cumulative for downstream bookkeeping (e.g. snapshots).
+export function accumulateSessionUsage(
+  agentId: string,
+  sessionId: string,
+  turnTokens: Omit<PersistedUsage, "costUSD">,
+  runCostUSD: number,
+  accounting?: { costMode?: "turn"; usageId?: string },
+): PersistedUsage {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId] ?? { topic: null, lastModified: 0 };
+  const prev = existing.usage;
+  const isTurnCost = accounting?.costMode === "turn";
+  // Keep only the latest key, atomically with its totals. Resume preserves it.
+  if (
+    isTurnCost &&
+    accounting.usageId &&
+    existing.lastAccountedUsageId === accounting.usageId
+  )
+    return (
+      prev ?? {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        costUSD: 0,
+      }
+    );
+  const next: PersistedUsage = {
+    inputTokens: (prev?.inputTokens ?? 0) + turnTokens.inputTokens,
+    outputTokens: (prev?.outputTokens ?? 0) + turnTokens.outputTokens,
+    cacheReadInputTokens:
+      (prev?.cacheReadInputTokens ?? 0) + turnTokens.cacheReadInputTokens,
+    cacheCreationInputTokens:
+      (prev?.cacheCreationInputTokens ?? 0) +
+      turnTokens.cacheCreationInputTokens,
+    costUSD: isTurnCost ? (prev?.costUSD ?? 0) + runCostUSD : runCostUSD,
+  };
+  map[sessionId] = {
+    ...existing,
+    usage: next,
+    lastModified: Date.now(),
+    ...(isTurnCost && accounting.usageId
+      ? { lastAccountedUsageId: accounting.usageId }
+      : {}),
+  };
+  saveSessionsMap(agentId, map);
+  return next;
+}
+
+// Called at resume time to roll the current-run usage into the prior-runs
+// accumulator so the SDK can reset its per-process counter without losing
+// the cost already spent. No-op if nothing has been spent yet.
+export function rollSessionUsageOnResume(agentId: string, sessionId: string) {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId];
+  if (!existing?.usage) return;
+  const u = existing.usage;
+  if (
+    u.costUSD === 0 &&
+    u.inputTokens === 0 &&
+    u.outputTokens === 0 &&
+    u.cacheReadInputTokens === 0 &&
+    u.cacheCreationInputTokens === 0
+  )
+    return;
+  const prior = existing.priorRunsUsage;
+  const rolled: PersistedUsage = {
+    inputTokens: (prior?.inputTokens ?? 0) + u.inputTokens,
+    outputTokens: (prior?.outputTokens ?? 0) + u.outputTokens,
+    cacheReadInputTokens:
+      (prior?.cacheReadInputTokens ?? 0) + u.cacheReadInputTokens,
+    cacheCreationInputTokens:
+      (prior?.cacheCreationInputTokens ?? 0) + u.cacheCreationInputTokens,
+    costUSD: (prior?.costUSD ?? 0) + u.costUSD,
+  };
+  map[sessionId] = {
+    ...existing,
+    priorRunsUsage: rolled,
+    usage: undefined,
+    lastModified: Date.now(),
+  };
+  saveSessionsMap(agentId, map);
+}
+
+export function appendSessionUsageSnapshot(
+  agentId: string,
+  sessionId: string,
+  entryId: string,
+  usage: PersistedUsage,
+) {
+  const map = loadSessionsMap(agentId);
+  const existing = map[sessionId] ?? { topic: null, lastModified: 0 };
+  const snapshots = existing.usageSnapshots ?? [];
+  // Coalesce snapshots that share an entryId (multiple results with no log
+  // activity between them - shouldn't happen, but keep the list compact).
+  const last = snapshots[snapshots.length - 1];
+  if (last && last.entryId === entryId) {
+    last.usage = usage;
+  } else {
+    snapshots.push({ entryId, usage });
+  }
+  map[sessionId] = {
+    ...existing,
+    usageSnapshots: snapshots,
+    lastModified: Date.now(),
+  };
+  saveSessionsMap(agentId, map);
+}
+
+// List all sessions for an agent (sorted by most recent first), with topics from sessions.json
+export function listAgentSessions(agentId: string): {
+  sessionId: string;
+  lastModified: number;
+  topic: string | null;
+  firstUserMessage: string | null;
+  cwd: string | null;
+  agentType: AgentInfo["agentType"] | null;
+  modelFamily: AgentInfo["modelFamily"] | null;
+  summary: string | null;
+  branched?: boolean;
+  forked?: boolean;
+}[] {
+  try {
+    const agentDir = join(LOGS_DIR, agentId);
+    if (!existsSync(agentDir)) return [];
+    const sessionsMap = loadSessionsMap(agentId);
+    let backfilledPreview = false;
+
+    // Collect all forkedFrom values to detect which sessions have been branched FROM
+    const branchedFromIds = new Set<string>();
+    for (const entry of Object.values(sessionsMap)) {
+      if (entry.forkedFrom) branchedFromIds.add(entry.forkedFrom);
+    }
+
+    // A crash can leave both forms of one session; list it once.
+    const sessionIds = new Set<string>();
+    for (const f of readdirSync(agentDir)) {
+      const named = sessionIdOfTranscript(f);
+      if (named) sessionIds.add(named.sessionId);
+    }
+    const sessions = [...sessionIds]
+      .flatMap((sid) => {
+        const file = resolveTranscript(agentDir, sid);
+        return file ? [{ sid, file }] : [];
+      })
+      .map(({ sid, file }) => {
+        const entry = sessionsMap[sid];
+        let legacyPreview: string | null = null;
+        if (entry?.firstUserMessage === undefined) {
+          legacyPreview = readLegacySessionPreview(file);
+          if (entry) {
+            sessionsMap[sid] = {
+              ...entry,
+              firstUserMessage: legacyPreview,
+            };
+            backfilledPreview = true;
+          }
+        }
+        const effectiveEntry = sessionsMap[sid];
+        return {
+          sessionId: sid,
+          lastModified:
+            effectiveEntry?.lastModified ?? Bun.file(file.path).lastModified,
+          topic: storedTopic(effectiveEntry?.topic),
+          firstUserMessage:
+            effectiveEntry?.firstUserMessage ?? legacyPreview ?? null,
+          cwd: effectiveEntry?.cwd ?? null,
+          agentType: effectiveEntry?.agentType ?? null,
+          modelFamily: effectiveEntry?.modelFamily ?? null,
+          summary: storedSummary(effectiveEntry?.summary),
+          ...(branchedFromIds.has(sid) ? { branched: true as const } : {}),
+          ...(effectiveEntry?.forkedFrom ? { forked: true as const } : {}),
+        };
+      })
+      .sort((a, b) => b.lastModified - a.lastModified);
+    if (backfilledPreview) saveSessionsMap(agentId, sessionsMap);
+    return sessions;
+  } catch {
+    return [];
+  }
+}
+
+// List every agent id that has a log directory on disk. Killed agents stay
+// here even though they're gone from agents.json, so /isomux-usage can still account
+// for their historical token spend.
+export function listAllAgentIdsOnDisk(): string[] {
+  try {
+    if (!existsSync(LOGS_DIR)) return [];
+    return readdirSync(LOGS_DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith("agent-"))
+      .map((d) => d.name);
+  } catch {
+    return [];
+  }
+}
+
+// Persisted agent config (subset of AgentInfo + session tracking)
+export interface PersistedAgent {
+  id: string;
+  name: string;
+  desk: number;
+  cwd: string;
+  outfit: AgentInfo["outfit"];
+  permissionMode: AgentInfo["permissionMode"];
+  // Backend-specific string. Claude: ModelFamily; Codex: GPT-5 family id.
+  modelFamily?: string;
+  effort?: EffortLevel;
+  // Engine. Missing field defaults to "claude" on load (legacy agents spawned
+  // before this field was added). Fixed at spawn.
+  agentType?: AgentInfo["agentType"];
+  // The agent's last failure (AgentInfo.failure). Absent = none.
+  failure?: AgentFailure;
+  // Codex-only sandbox setting.
+  codexSandbox?: AgentInfo["codexSandbox"];
+  // OpenCode only: AgentInfo.officeFreeModel. Absent on every agent the
+  // office did not seed on a free model.
+  officeFreeModel?: string;
+  lastSessionId: string | null;
+  topic: string | null;
+  customInstructions: string | null;
+  // Identity reference for per-user env at spawn/resume time. `userId` is
+  // authoritative for env lookup (via buildEnvForUserId) and identifies
+  // the agent's manager, shown in the system prompt user section. Set at
+  // spawn; agents.setManager and a member deletion change it. `manager` is
+  // the matching display snapshot of the manager's name; it can go stale
+  // across renames. Old files store it as `username` (see MANAGER_ALIAS). Both
+  // null on legacy unowned agents.
+  userId?: string | null;
+  manager?: string | null;
+  // Stable room id (matches the container Room.id). Persisted agents
+  // are explicitly room-id keyed. Physical nesting under rooms stays the source
+  // of truth, so this is optional and backfilled from the container on load -
+  // there is no structural flatten to {rooms, agents} (deferred/not
+  // required).
+  roomId?: string;
+  // Privileged-token flag (default false). Stamped into the agent's bearer
+  // token at mint time so it carries its spawning user's room-scoped operator
+  // capabilities. Absent on agents persisted before this field landed; read
+  // sites coerce a missing value with `?? false`, so there is NO migration
+  // backfill (which keeps the saveAgents→loadAgents round-trip lossless - see
+  // migratePersistedAgent).
+  // Who spawned the agent and the root of its spawn tree (AgentInfo).
+  spawnedByAgentId?: string;
+  spawnRootAgentId?: string;
+  privileged?: boolean;
+  // The access slider stop (AgentInfo). Absent on agents saved before the
+  // slider: privileged decides (agentAccessOf). A pack an older version saved
+  // beside it is not read: the stop decides the token limits.
+  access?: AgentAccess;
+  // Automatic handoff switch. Written only when off; absent reads as true.
+  autoHandoff?: boolean;
+  // Its token trigger. Written only off the default; absent reads as
+  // AUTO_HANDOFF_DEFAULT_TOKENS.
+  autoHandoffTokens?: number;
+  // The pending resume after a usage limit, epoch ms (server/limit-resume.ts).
+  // Absent when none is pending.
+  limitResumeAt?: number;
+  // ManagedAgent.heardFrom. Absent when empty.
+  heardFrom?: string[];
+  // ManagedAgent.heardFromMembers (user ids). Absent when empty.
+  heardFromMembers?: string[];
+  // Background work the next wake must name as ended: the live list at the
+  // last save, or the list a release ended. Omitted when none.
+  backgroundTasks?: BackgroundTask[];
+  // The agent runs on the office sign-in because its member's own sign-in
+  // reached its usage limit (server/provider-fallback.ts). Absent when not.
+  officeFallback?: true;
+}
+
+export interface PersistedUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+  costUSD: number;
+}
+
+// MANAGER_ALIAS: before task f41c93e9 the manager snapshot was stored as
+// `username`, and the releases up to task 744fa64a wrote both keys. On load a
+// present `manager` key wins, even when null; otherwise `username` is used.
+// The loaded record carries `manager` only. Returns false when neither key was
+// present (the record is stamped manager:null).
+function resolveManagerAlias(record: {
+  manager?: string | null;
+  username?: string | null;
+}): boolean {
+  const known = "manager" in record || "username" in record;
+  if (!("manager" in record)) record.manager = record.username ?? null;
+  delete record.username;
+  return known;
+}
+
+// Migrate a persisted agent that may have the legacy `model: "claude-opus-4-6"`
+// field to the current `modelFamily: "opus"` shape. Mutates in place.
+function migratePersistedAgent(
+  agent: PersistedAgent & { model?: string },
+): void {
+  // NOTE: `privileged` needs no backfill here. It's an optional field and every
+  // read site coerces a missing value with `?? false`, so a legacy agent (no
+  // field) already behaves as not-privileged - and NOT rewriting it keeps the
+  // saveAgents->loadAgents round-trip lossless.
+  if (agent.modelFamily) return;
+  if (typeof agent.model === "string") {
+    agent.modelFamily = familyFromLegacyModel(agent.model);
+    delete agent.model;
+  }
+}
+
+export interface Room {
+  type?: "office" | "lobby";
+  // Bootstrap retry marker, removed after the default lobby agent is present.
+  defaultAgentPending?: true;
+  id: string; // stable 8-char hex
+  name: string; // display name
+  prompt: string | null; // room-level prompt
+  // The room's chosen pet, or absent/null for the default. Optional because
+  // every agents.json written before the picker existed has no such key, and
+  // this repo has self-hosters whose files must load unchanged.
+  pet?: RoomPet | null;
+  // The look the room is drawn in, or absent/null for the office look. Optional
+  // for the same reason as `pet`: every agents.json written before skins
+  // existed has no such key, and this repo has self-hosters whose files must
+  // load unchanged.
+  skin?: RoomSkin | null;
+  // The decor choices on top of the skin, or absent/null for none. Optional
+  // for the same reason as `skin`.
+  decor?: RoomDecor | null;
+  // Older releases also wrote `backRoom`, the back room setting. Load ignores
+  // it: every room but the lobby has a back room (task e2fb9fa0).
+  // The folder new agents in the room start in, or absent/null for "~".
+  // Optional for the same reason as `pet`.
+  cwd?: string | null;
+  agents: PersistedAgent[];
+}
+
+// Rename a state file that cannot be read or parsed aside with a timestamp
+// suffix, so a later save can never clobber data a human might still want to
+// inspect; the caller then starts empty. If the rename fails (e.g.
+// permissions), the file is left alone: saves may still overwrite it in this
+// degraded state, but nothing is written over it at load time. Never throws.
+function quarantineCorruptFile(path: string, err: unknown): void {
+  const name = basename(path);
+  console.error(`Corrupt ${name}; quarantining:`, errMessage(err));
+  try {
+    renameSync(path, `${path}.corrupt-${Date.now()}`);
+  } catch (renameErr) {
+    console.error(`Failed to quarantine ${name}:`, errMessage(renameErr));
+  }
+}
+
+export function loadAgents(): Room[] {
+  const defaultRoom = (): Room => ({
+    id: generateRoomId(),
+    name: "Room 1",
+    prompt: null,
+    agents: [],
+  });
+  let rooms: (Room & { envFile?: string })[];
+  try {
+    if (!existsSync(AGENTS_FILE)) return [defaultRoom()];
+    const content = readFileSync(AGENTS_FILE, "utf-8");
+    const parsed = JSON.parse(content) as unknown;
+    if (!Array.isArray(parsed)) throw new Error("not an array");
+    if (parsed.length === 0) return [defaultRoom()];
+
+    const first: unknown = parsed[0];
+
+    if (
+      first &&
+      typeof first === "object" &&
+      "name" in first &&
+      "agents" in first
+    ) {
+      rooms = parsed as (Room & { envFile?: string })[];
+    } else if (Array.isArray(first)) {
+      rooms = (parsed as PersistedAgent[][]).map((agents, i) => ({
+        id: generateRoomId(),
+        name: `Room ${i + 1}`,
+        prompt: null,
+        agents,
+      }));
+    } else {
+      rooms = [
+        {
+          id: generateRoomId(),
+          name: "Room 1",
+          prompt: null,
+          agents: parsed as PersistedAgent[],
+        },
+      ];
+    }
+  } catch (err) {
+    // The boot runs on the default room and its first save replaces the
+    // file, so move the unreadable bytes aside first.
+    quarantineCorruptFile(AGENTS_FILE, err);
+    return [defaultRoom()];
+  }
+
+  // Migrate each room: fill in missing id / prompt; drop legacy envFile.
+  const existingIds: string[] = rooms
+    .map((r) => r.id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  let strippedRoomEnv = 0;
+  let migratedAgents = 0;
+  let backfilledRoomIds = 0;
+  for (const room of rooms) {
+    if (typeof room.id !== "string" || room.id.length === 0) {
+      room.id = generateRoomId(existingIds);
+      existingIds.push(room.id);
+    }
+    if (typeof room.prompt !== "string") room.prompt = null;
+    if (typeof room.envFile === "string" && room.envFile) {
+      console.log(
+        `[migration] room "${room.name}" had envFile=${room.envFile} (now removed; add its variables on the Integrations page if you still want them applied)`,
+      );
+      strippedRoomEnv++;
+    }
+    delete room.envFile;
+    for (const agent of room.agents) {
+      migratePersistedAgent(agent);
+      // Stamp the stable roomId from the container room so each
+      // persisted agent is explicitly room-id keyed. Physical nesting stays the
+      // source of truth: backfill when missing, and on the (defensive) mismatch
+      // case prefer the container and log.
+      if (typeof agent.roomId !== "string" || agent.roomId.length === 0) {
+        agent.roomId = room.id;
+        backfilledRoomIds++;
+      } else if (agent.roomId !== room.id) {
+        console.log(
+          `[migration] agent ${agent.id} roomId ${agent.roomId} != container room ${room.id}; using container`,
+        );
+        agent.roomId = room.id;
+        backfilledRoomIds++;
+      }
+      // Stamp manager: null on legacy agents that pre-date the user/device split.
+      if (!resolveManagerAlias(agent)) migratedAgents++;
+      // userId resolution from the legacy manager snapshot lives in
+      // agent-manager.ts (which can statically import users.ts without
+      // creating a cycle with persistence.ts). loadAgents() leaves the
+      // field unset; restoreAgents() (server/agent-restore.ts) fills it.
+    }
+  }
+  if (migratedAgents > 0) {
+    console.log(
+      `[migration] migrated ${migratedAgents} agents to unowned (manager:null); spawn new agents to apply per-user env`,
+    );
+  }
+  if (strippedRoomEnv > 0) {
+    console.log(
+      `[migration] stripped envFile from ${strippedRoomEnv} room(s); env is now per-user`,
+    );
+  }
+  if (backfilledRoomIds > 0) {
+    console.log(
+      `[migration] stamped roomId on ${backfilledRoomIds} persisted agent(s) from their container room`,
+    );
+  }
+  return rooms;
+}
+
+export function saveAgents(rooms: Room[]) {
+  try {
+    atomicWriteFileSync(AGENTS_FILE, JSON.stringify(rooms, null, 2));
+  } catch (err) {
+    console.error("Failed to save agents:", err);
+  }
+}
+
+// Agent manifest for discovery by other agents. The same manifest is served
+// over HTTP as GET /agents (see server/isomux-office.ts); buildManifest is the single
+// source of the entry shape so the file and the endpoint can't drift.
+const MANIFEST_FILE = join(ISOMUX_DIR, "agents-summary.json");
+
+export interface ManifestAgentInput {
+  id: string;
+  name: string;
+  desk: number;
+  // 0-based ordinary room index, or null for a lobby agent (roomName is
+  // "Lobby").
+  room: number | null;
+  roomName: string;
+  // Stable room id - the value memory scopeIds and room-targeting routes
+  // expect (the 1-based `room` number is display-only).
+  roomId: string;
+  topic: string | null;
+  cwd: string;
+  modelFamily: string;
+  model: string;
+  effort: EffortLevel;
+  permissionMode: AgentInfo["permissionMode"];
+  sandbox: AgentInfo["codexSandbox"] | null;
+  manager: string | null;
+}
+
+export function buildManifest(agents: ManifestAgentInput[]) {
+  return agents.map((a) => ({
+    id: a.id,
+    name: a.name,
+    desk: a.desk,
+    room: a.room === null ? null : a.room + 1, // 1-based for human readability
+    roomName: a.roomName,
+    roomId: a.roomId,
+    topic: a.topic,
+    cwd: a.cwd,
+    modelFamily: a.modelFamily,
+    model: a.model,
+    effort: a.effort,
+    permissionMode: a.permissionMode,
+    sandbox: a.sandbox,
+    manager: a.manager,
+    logDir: join(LOGS_DIR, a.id),
+  }));
+}
+
+// The killed-roster analogue, served as GET /agents?killed=1.
+// Never written to a file - a killed agent is not something a file-based reader
+// polls - but it lives here so `logDir` is derived in exactly one place. The
+// KilledAgentSummary fields pass through untouched; logDir is the addition that
+// makes the id actionable (it is where the transcripts the log route serves are).
+export function buildKilledManifest(killed: readonly KilledAgentSummary[]) {
+  return killed.map((k) => ({ ...k, logDir: join(LOGS_DIR, k.id) }));
+}
+
+export function writeManifest(agents: ManifestAgentInput[]) {
+  try {
+    atomicWriteFileSync(
+      MANIFEST_FILE,
+      JSON.stringify(buildManifest(agents), null, 2),
+    );
+  } catch (err) {
+    console.error("Failed to write manifest:", err);
+  }
+}
+
+const RECENT_CWDS_FILE = join(ISOMUX_DIR, "recent-cwds.json");
+const MAX_RECENT_CWDS = 20;
+
+export function loadRecentCwds(): string[] {
+  try {
+    if (!existsSync(RECENT_CWDS_FILE)) return [];
+    return JSON.parse(readFileSync(RECENT_CWDS_FILE, "utf-8")) as string[];
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentCwd(cwd: string) {
+  try {
+    const recent = loadRecentCwds().filter((c) => c !== cwd);
+    recent.unshift(cwd);
+    atomicWriteFileSync(
+      RECENT_CWDS_FILE,
+      JSON.stringify(recent.slice(0, MAX_RECENT_CWDS), null, 2),
+    );
+  } catch (err) {
+    console.error("Failed to save recent cwd:", err);
+  }
+}
+
+// Office-level settings stored in office-config.json. envFile remains only as a
+// boot-migration marker for old installs.
+// On first load, if the legacy office-prompt.md exists and no config file does,
+// fold the .md content into the JSON and leave the .md in place as a one-time backup.
+//
+// The same file also carries deployment-level keys not edited via the UI
+// (currently `publicOrigin` - see docs/security-audit.md "Public origin"). Those keys
+// are NOT part of OfficeSettings; `loadOfficeConfig`/`saveOfficeConfig`
+// only surface prompt + envFile + name + experimental settings to the
+// UI-mutated office state. Save uses
+// a read-modify-write so sibling keys outside OfficeSettings survive UI
+// saves.
+export function loadOfficeConfig(): OfficeSettings {
+  try {
+    if (existsSync(OFFICE_CONFIG_FILE)) {
+      const parsed = JSON.parse(
+        readFileSync(OFFICE_CONFIG_FILE, "utf-8"),
+      ) as Partial<OfficeSettings>;
+      return {
+        prompt:
+          typeof parsed.prompt === "string" && parsed.prompt
+            ? parsed.prompt
+            : null,
+        envFile:
+          typeof parsed.envFile === "string" && parsed.envFile
+            ? parsed.envFile
+            : null,
+        name:
+          typeof parsed.name === "string" && parsed.name.trim()
+            ? parsed.name.trim()
+            : null,
+      };
+    }
+  } catch (err) {
+    console.error("Failed to load office config:", err);
+  }
+  // Migration: fold legacy office-prompt.md into the config on first load.
+  let legacyPrompt: string | null = null;
+  try {
+    if (existsSync(OFFICE_PROMPT_FILE)) {
+      const raw = readFileSync(OFFICE_PROMPT_FILE, "utf-8");
+      if (raw.trim()) legacyPrompt = raw;
+    }
+  } catch {}
+  const config: OfficeSettings = {
+    prompt: legacyPrompt,
+    envFile: null,
+    name: null,
+  };
+  // Only persist if the legacy prompt actually had content - otherwise a fresh
+  // install touches a new file for no reason, and the next save/set will write
+  // it anyway once there's real data.
+  if (legacyPrompt) {
+    try {
+      atomicWriteFileSync(OFFICE_CONFIG_FILE, JSON.stringify(config, null, 2));
+    } catch (err) {
+      console.error("Failed to write initial office config:", err);
+    }
+  }
+  return config;
+}
+
+export function saveOfficeConfig(config: OfficeSettings) {
+  try {
+    const merged: Record<string, unknown> = {
+      ...readOfficeConfigRaw(),
+      prompt: config.prompt,
+      envFile: config.envFile,
+      name: config.name,
+    };
+    // Retired panel preferences must not return on a later load.
+    delete merged.experimental;
+    atomicWriteFileSync(OFFICE_CONFIG_FILE, JSON.stringify(merged, null, 2));
+  } catch (err) {
+    console.error("Failed to save office config:", err);
+  }
+}
+
+// The member usage cap switch and member share (server/member-usage-cap.ts).
+// Kept in office-config.json beside OfficeSettings; an absent switch reads as
+// off, an absent or invalid share as the default.
+export function loadMemberUsageCap(): boolean {
+  return readOfficeConfigRaw().memberUsageCap === true;
+}
+
+export function saveMemberUsageCap(enabled: boolean): void {
+  saveOfficeConfigField("memberUsageCap", enabled);
+}
+
+// The fallback to the office sign-in (server/provider-fallback.ts), beside
+// the settings in office-config.json. An absent switch reads as off.
+export function loadProviderFallback(): boolean {
+  return readOfficeConfigRaw().providerFallback === true;
+}
+
+export function saveProviderFallback(enabled: boolean): void {
+  saveOfficeConfigField("providerFallback", enabled);
+}
+
+// The "Record terminals" switch (server/terminal-recorder.ts), beside the
+// settings in office-config.json. An absent switch reads as off.
+export function loadRecordTerminals(): boolean {
+  return readOfficeConfigRaw().recordTerminals === true;
+}
+
+export function saveRecordTerminals(enabled: boolean): void {
+  saveOfficeConfigField("recordTerminals", enabled);
+}
+
+// The owner's switch for one PID namespace per agent
+// (server/process-isolation.ts), beside the settings in office-config.json.
+// An absent switch reads as on.
+export function loadProcessIsolation(): boolean {
+  return readOfficeConfigRaw().processIsolation !== false;
+}
+
+export function saveProcessIsolation(enabled: boolean): void {
+  saveOfficeConfigField("processIsolation", enabled);
+}
+
+// The owner's switch that labels Claude agents as Isomux traffic
+// (CLAUDE_CODE_ENTRYPOINT, server/backends/claude.ts), beside the settings in
+// office-config.json. An absent switch reads as off.
+export function loadClaudeIsomuxLabel(): boolean {
+  return readOfficeConfigRaw().claudeIsomuxLabel === true;
+}
+
+export function saveClaudeIsomuxLabel(enabled: boolean): void {
+  saveOfficeConfigField("claudeIsomuxLabel", enabled);
+}
+
+// The owner's switch for the resume after a usage limit
+// (server/limit-resume.ts), beside the settings in office-config.json. An
+// absent switch reads as on.
+export function loadLimitResume(): boolean {
+  return readOfficeConfigRaw().limitResume !== false;
+}
+
+export function saveLimitResume(enabled: boolean): void {
+  saveOfficeConfigField("limitResume", enabled);
+}
+
+// Set once the boot backfill of AgentInfo.officeFreeModel ran (task
+// c00b3973), so it never runs again.
+export function loadFreeModelMarkBackfillDone(): boolean {
+  return readOfficeConfigRaw().freeModelMarkBackfillDone === true;
+}
+
+export function saveFreeModelMarkBackfillDone(): void {
+  saveOfficeConfigField("freeModelMarkBackfillDone", true);
+}
+
+export function loadMemberUsageShare(): number {
+  const share = readOfficeConfigRaw().memberUsageShare;
+  return validMemberShare(share) ? share : DEFAULT_MEMBER_SHARE;
+}
+
+export function saveMemberUsageShare(share: number): void {
+  saveOfficeConfigField("memberUsageShare", share);
+}
+
+function saveOfficeConfigField(key: string, value: unknown): void {
+  try {
+    atomicWriteFileSync(
+      OFFICE_CONFIG_FILE,
+      JSON.stringify({ ...readOfficeConfigRaw(), [key]: value }, null, 2),
+    );
+  } catch (err) {
+    console.error(`Failed to save ${key}:`, err);
+  }
+}
+
+// The backup settings (server/backup.ts), beside the settings in
+// office-config.json. Raw values: backup.ts validates them and fills defaults.
+export function loadBackupSettingsRaw(): {
+  intervalHours: unknown;
+  retention: unknown;
+  dir: unknown;
+} {
+  const raw = readOfficeConfigRaw();
+  return {
+    intervalHours: raw.backupIntervalHours,
+    retention: raw.backupRetention,
+    dir: raw.backupDir,
+  };
+}
+
+// All three in one write. Throws when the write fails, so a save is never
+// reported as done when it is not.
+export function saveBackupSettingsRaw(settings: {
+  intervalHours: number;
+  retention: number;
+  dir: string | null;
+}): void {
+  atomicWriteFileSync(
+    OFFICE_CONFIG_FILE,
+    JSON.stringify(
+      {
+        ...readOfficeConfigRaw(),
+        backupIntervalHours: settings.intervalHours,
+        backupRetention: settings.retention,
+        backupDir: settings.dir,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+// The automatic log cleanup settings (server/storage-retention.ts), beside
+// the backup settings in office-config.json. Raw values: storage-retention.ts
+// validates them and fills defaults.
+export function loadLogRetentionRaw(): {
+  compressAfterDays: unknown;
+  deleteAfterDays: unknown;
+} {
+  const raw = readOfficeConfigRaw();
+  return {
+    compressAfterDays: raw.logsCompressAfterDays,
+    deleteAfterDays: raw.logsDeleteAfterDays,
+  };
+}
+
+// Both in one write. Throws when the write fails.
+export function saveLogRetentionRaw(settings: {
+  compressAfterDays: number;
+  deleteAfterDays: number | null;
+}): void {
+  atomicWriteFileSync(
+    OFFICE_CONFIG_FILE,
+    JSON.stringify(
+      {
+        ...readOfficeConfigRaw(),
+        logsCompressAfterDays: settings.compressAfterDays,
+        logsDeleteAfterDays: settings.deleteAfterDays,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+// Server/deployment config that shares office-config.json but isn't part of
+// the UI-mutated OfficeSettings. Server reads at boot only; writes are
+// operator-authored (direct file edit, or future tooling that runs outside
+// the agent safety-hook sandbox).
+
+export interface ServerConfig {
+  publicOrigin: string | null;
+  // `null` means the JSON didn't carry the field at all (legacy / unset).
+  // Callers decide the migration default: a present `publicOrigin` implies
+  // the operator was on a networked install pre-redesign, so externalAccess
+  // should effectively be true.
+  externalAccess: boolean | null;
+  // Operator/deployment-authored. The server reads this field but never writes
+  // it, so Access-pane saves preserve the deployment's bind choice.
+  networkBind: "auto" | "loopback" | "all";
+  // Operator/deployment-authored, like networkBind: the proxy in front of the
+  // office (server/proxy-trust.ts).
+  trustedProxy: TrustedProxy;
+}
+
+// The keys of office-config.json that belong to the machine, not to the
+// office: an office move (server/office-move-swap.ts) keeps the new
+// machine's value of each and takes every other key from the old office. A
+// new key goes in one of the two lists.
+export const OFFICE_CONFIG_BOX_KEYS: readonly string[] = [
+  "publicOrigin",
+  "externalAccess",
+  "networkBind",
+  "trustedProxy",
+  // A path on this machine.
+  "backupDir",
+  // A path on this machine (a boot-migration marker of old installs).
+  "envFile",
+  // Depends on what this machine's kernel allows.
+  "processIsolation",
+];
+
+/** The keys that move with the office. */
+export const OFFICE_CONFIG_OFFICE_KEYS: readonly string[] = [
+  "prompt",
+  "name",
+  "experimental",
+  "memberUsageCap",
+  "memberUsageShare",
+  "providerFallback",
+  "recordTerminals",
+  "claudeIsomuxLabel",
+  "limitResume",
+  "freeModelMarkBackfillDone",
+  "backupIntervalHours",
+  "backupRetention",
+  "logsCompressAfterDays",
+  "logsDeleteAfterDays",
+  "cronjobsPrompt",
+];
+
+// Re-read the raw JSON object so save paths can do a read-modify-write that
+// preserves unrelated sibling keys (e.g. `publicOrigin` when the UI saves
+// prompt/envFile, or vice versa). Always returns a plain object - missing
+// file or parse failure both map to `{}`.
+function readOfficeConfigRaw(): Record<string, unknown> {
+  try {
+    if (!existsSync(OFFICE_CONFIG_FILE)) return {};
+    const parsed: unknown = JSON.parse(
+      readFileSync(OFFICE_CONFIG_FILE, "utf-8"),
+    );
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+// Read `publicOrigin` + `externalAccess` from office-config.json. Invalid
+// values are logged and ignored. publicOrigin must validate as a public
+// origin (https://<host> or http://localhost); externalAccess must be a
+// boolean. Both fields surface as null when absent so the caller can apply
+// migration defaults.
+export function loadServerConfig(): ServerConfig {
+  const raw = readOfficeConfigRaw();
+  let publicOrigin: string | null = null;
+  if ("publicOrigin" in raw) {
+    const candidate = raw.publicOrigin;
+    if (candidate === null) {
+      publicOrigin = null;
+    } else if (typeof candidate !== "string") {
+      console.error(
+        "[server-config] publicOrigin in office-config.json is not a string; ignoring",
+      );
+    } else {
+      const normalized = normalizePublicOrigin(candidate);
+      if (!normalized) {
+        console.error(
+          `[server-config] publicOrigin "${candidate}" in office-config.json is not a valid public origin (need https://<host> or http://localhost); ignoring`,
+        );
+      } else {
+        publicOrigin = normalized;
+      }
+    }
+  }
+  let externalAccess: boolean | null = null;
+  if ("externalAccess" in raw) {
+    const candidate = raw.externalAccess;
+    if (typeof candidate === "boolean") {
+      externalAccess = candidate;
+    } else if (candidate !== null) {
+      console.error(
+        "[server-config] externalAccess in office-config.json is not a boolean; ignoring",
+      );
+    }
+  }
+  let networkBind: "auto" | "loopback" | "all" = "auto";
+  if ("networkBind" in raw) {
+    const candidate = raw.networkBind;
+    if (
+      candidate === "auto" ||
+      candidate === "loopback" ||
+      candidate === "all"
+    ) {
+      networkBind = candidate;
+    } else if (candidate !== null) {
+      console.error(
+        '[server-config] networkBind in office-config.json must be "auto", "loopback", or "all"; using auto',
+      );
+    }
+  }
+  let trustedProxy: TrustedProxy = "none";
+  if ("trustedProxy" in raw) {
+    const candidate = raw.trustedProxy;
+    if (TRUSTED_PROXY_VALUES.includes(candidate as TrustedProxy)) {
+      trustedProxy = candidate as TrustedProxy;
+    } else if (candidate !== null) {
+      console.error(
+        '[server-config] trustedProxy in office-config.json must be "none", "same-host", or "load-balancer"; using none',
+      );
+    }
+  }
+  return { publicOrigin, externalAccess, networkBind, trustedProxy };
+}
+
+// Persist `publicOrigin` and `externalAccess` to office-config.json,
+// preserving all other keys. Validates publicOrigin so callers fail loudly
+// rather than write a value the server would silently drop. externalAccess
+// is plain boolean storage; null means "remove the field" so loadServerConfig
+// returns to the unset state.
+export function saveServerConfig(
+  config: Pick<ServerConfig, "publicOrigin" | "externalAccess">,
+) {
+  let nextOrigin: string | null;
+  if (config.publicOrigin === null) {
+    nextOrigin = null;
+  } else {
+    const normalized = normalizePublicOrigin(config.publicOrigin);
+    if (!normalized) {
+      throw new Error(
+        `invalid publicOrigin: ${config.publicOrigin} (need https://<host> or http://localhost)`,
+      );
+    }
+    nextOrigin = normalized;
+  }
+  const merged: Record<string, unknown> = {
+    ...readOfficeConfigRaw(),
+    publicOrigin: nextOrigin,
+  };
+  if (config.externalAccess === null) {
+    delete merged.externalAccess;
+  } else {
+    merged.externalAccess = config.externalAccess;
+  }
+  atomicWriteFileSync(OFFICE_CONFIG_FILE, JSON.stringify(merged, null, 2));
+}
+
+// Minimal dotenv parser. Supports KEY=VALUE, comments (#), export prefix,
+// single/double-quoted values (\n escape inside double quotes). Blank lines ignored.
+// Throws with "line N" context if a non-blank line can't be parsed.
+export function parseDotenv(content: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    const raw = line;
+    // Strip the BOM from the first line (0xfeff).
+    if (i === 0 && line.charCodeAt(0) === 0xfeff) line = line.slice(1);
+    const stripped = line.trim();
+    if (!stripped || stripped.startsWith("#")) continue;
+    const working = stripped.startsWith("export ")
+      ? stripped.slice(7).trimStart()
+      : stripped;
+    const eqIdx = working.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new Error(`parse error at line ${i + 1}: ${JSON.stringify(raw)}`);
+    }
+    const key = working.slice(0, eqIdx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      throw new Error(
+        `parse error at line ${i + 1}: invalid key ${JSON.stringify(key)}`,
+      );
+    }
+    let value = working.slice(eqIdx + 1).trim();
+    if (value.length >= 2 && value[0] === '"' && value.endsWith('"')) {
+      value = value
+        .slice(1, -1)
+        .replace(/\\n/g, "\n")
+        .replace(/\\r/g, "\r")
+        .replace(/\\t/g, "\t")
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\");
+    } else if (value.length >= 2 && value[0] === "'" && value.endsWith("'")) {
+      value = value.slice(1, -1);
+    } else if (value[0] === '"' || value[0] === "'") {
+      throw new Error(
+        `parse error at line ${i + 1}: unterminated quoted value`,
+      );
+    } else {
+      // Strip an inline comment only when whitespace precedes the hash.
+      const hashMatch = value.match(/\s+#/);
+      if (hashMatch && hashMatch.index !== undefined)
+        value = value.slice(0, hashMatch.index);
+      value = value.trim();
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+// Read and parse an env file. Returns the key/value map on success,
+// throws a descriptive error on failure (missing, unreadable, parse error).
+export function readEnvFile(path: string): Record<string, string> {
+  if (!path.startsWith("/")) {
+    throw new Error("env file path must be absolute");
+  }
+  if (!existsSync(path)) {
+    throw new Error(`file not found: ${path}`);
+  }
+  let content: string;
+  try {
+    content = readFileSync(path, "utf-8");
+  } catch (err) {
+    throw new Error(`unreadable: ${errMessage(err)}`, {
+      cause: err,
+    });
+  }
+  return parseDotenv(content);
+}
+
+// Per-agent last-known snapshot. Entries are never removed.
+// Consumers: /isomux-usage (attribution) and the spawn menu's revive chips
+// (config rehydration). `killedAt: null` means currently-alive (or legacy
+// pre-revive entry); revive-payload fields are optional for backward
+// compat with the existing on-disk file.
+export interface AgentHistoryEntry {
+  name: string;
+  lastRoomId: string;
+  lastRoomName: string;
+  killedAt?: number | null;
+  cwd?: string;
+  outfit?: AgentInfo["outfit"];
+  permissionMode?: AgentInfo["permissionMode"];
+  modelFamily?: string;
+  effort?: EffortLevel;
+  agentType?: AgentInfo["agentType"];
+  codexSandbox?: AgentInfo["codexSandbox"];
+  // AgentInfo.officeFreeModel, so a revived agent keeps it.
+  officeFreeModel?: string;
+  lastSessionId?: string | null;
+  topic?: string | null;
+  customInstructions?: string | null;
+  userId?: string | null;
+  // Old files store it as `username` (MANAGER_ALIAS).
+  manager?: string | null;
+  // Privileged-token flag, snapshotted so a killed agent revives with the
+  // same privilege it had. Absent ⇒ false (legacy/normal agents).
+  privileged?: boolean;
+  // The access slider stop, snapshotted like privileged.
+  access?: AgentAccess;
+  // AgentInfo's spawn-tree fields, snapshotted so a revived agent keeps them.
+  spawnedByAgentId?: string;
+  spawnRootAgentId?: string;
+  // Automatic handoff switch, snapshotted like privileged. Absent ⇒ on.
+  autoHandoff?: boolean;
+  // Its token trigger, snapshotted the same way. Absent ⇒ the default.
+  autoHandoffTokens?: number;
+  // Resume-after-usage-limit switch, snapshotted like autoHandoff. Absent ⇒ on.
+  limitResume?: boolean;
+}
+export type AgentHistory = Record<string, AgentHistoryEntry>;
+
+export function loadAgentHistory(): AgentHistory {
+  try {
+    if (!existsSync(AGENT_HISTORY_FILE)) return {};
+    const history = JSON.parse(
+      readFileSync(AGENT_HISTORY_FILE, "utf-8"),
+    ) as AgentHistory;
+    for (const entry of Object.values(history)) resolveManagerAlias(entry);
+    return history;
+  } catch {
+    return {};
+  }
+}
+
+export function saveAgentHistory(history: AgentHistory) {
+  try {
+    atomicWriteFileSync(AGENT_HISTORY_FILE, JSON.stringify(history, null, 2));
+  } catch (err) {
+    console.error("Failed to save agent history:", err);
+  }
+}
+
+const SCHEDULED_MESSAGES_FILE = join(ISOMUX_DIR, "scheduled-messages.json");
+
+// Load the raw scheduled-messages array. Returns unknown[] - per-entry shape
+// validation belongs to the scheduled-message manager (so it also applies to
+// injected test persistence), not here. A corrupt file is QUARANTINED (renamed
+// aside with a timestamp suffix) rather than left in place, so a later save
+// can never clobber data a human might still want to inspect; the load then
+// starts empty. Never throws.
+export function loadScheduledMessagesRaw(): unknown[] {
+  try {
+    if (!existsSync(SCHEDULED_MESSAGES_FILE)) return [];
+    const parsed: unknown = JSON.parse(
+      readFileSync(SCHEDULED_MESSAGES_FILE, "utf-8"),
+    );
+    if (!Array.isArray(parsed)) throw new Error("not an array");
+    return parsed;
+  } catch (err) {
+    quarantineCorruptFile(SCHEDULED_MESSAGES_FILE, err);
+    return [];
+  }
+}
+
+// Unlike the other save* helpers, this THROWS on failure: a schedule/cancel
+// request whose durable write failed must fail the HTTP request (a memory-only
+// scheduled message would silently die on restart - review-pinned behavior).
+export function saveScheduledMessages(entries: ScheduledMessageEntry[]) {
+  atomicWriteFileSync(
+    SCHEDULED_MESSAGES_FILE,
+    JSON.stringify(entries, null, 2),
+  );
+}
+
+const MESSAGE_QUEUES_FILE = join(ISOMUX_DIR, "message-queues.json");
+
+// On-disk shape: { [agentId]: { queue: QueuedMessage[], dedupe: { [cid]: expiresAtMs } } }.
+// Per-record shape validation belongs to agent-manager (which also drops
+// records for agents no longer on disk); this layer owns only the file
+// contract. A corrupt file is QUARANTINED (renamed aside with a timestamp
+// suffix) rather than left in place - same policy as scheduled-messages.
+// Never throws.
+export function loadMessageQueuesRaw(): Record<string, unknown> {
+  try {
+    if (!existsSync(MESSAGE_QUEUES_FILE)) return {};
+    const parsed: unknown = JSON.parse(
+      readFileSync(MESSAGE_QUEUES_FILE, "utf-8"),
+    );
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      throw new Error("not an object");
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    quarantineCorruptFile(MESSAGE_QUEUES_FILE, err);
+    return {};
+  }
+}
+
+// Side-effect-free read of the same file, for callers that must NOT quarantine.
+// loadMessageQueuesRaw renames a corrupt file aside; that is right for the boot
+// path and wrong for anything read-only (the storage pruner reads the durable
+// queue to learn which attachments are still owed to an undelivered message -
+// see server/storage-prune.ts - and a dry run must never move a user's file).
+//
+// EMPTY and UNKNOWN are separate results, deliberately. A caller that is about
+// to DELETE files based on "nothing is queued" must not be handed the same
+// answer for "the queue is genuinely empty" and "the queue file could not be
+// read or parsed". An absent file is a real, valid empty (a fresh box); an
+// unreadable or malformed one is `ok: false` and the caller has to decide -
+// the pruner treats it as fail-closed.
+export type MessageQueuesPeek =
+  { ok: true; records: Record<string, unknown> } | { ok: false };
+
+export function peekMessageQueuesRaw(): MessageQueuesPeek {
+  if (!existsSync(MESSAGE_QUEUES_FILE)) return { ok: true, records: {} };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(MESSAGE_QUEUES_FILE, "utf-8"));
+  } catch {
+    return { ok: false };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false };
+  }
+  return { ok: true, records: parsed as Record<string, unknown> };
+}
+
+// THROWS on failure. The ACCEPTANCE path (enqueueMessage) needs the throw to
+// roll back and fail the request - an acked-but-unpersisted message would be
+// silent loss on restart (review-pinned, mirrors saveScheduledMessages).
+// Post-accept callers (drain/cancel/clear) catch and log instead: the backend
+// already accepted, and stale disk merely widens at-least-once replay.
+export function saveMessageQueues(store: Record<string, unknown>) {
+  atomicWriteFileSync(MESSAGE_QUEUES_FILE, JSON.stringify(store, null, 2));
+}
+
+const TURNS_IN_FLIGHT_FILE = join(ISOMUX_DIR, "turns-in-flight.json");
+
+// On-disk shape: { [agentId]: TurnInFlightRecord } (server/restart-wake.ts).
+// Record validation belongs to restart-wake's boot plan. A corrupt file is
+// quarantined, like message-queues.json. Never throws.
+export function loadTurnsInFlightRaw(
+  file = TURNS_IN_FLIGHT_FILE,
+): Record<string, unknown> {
+  try {
+    if (!existsSync(file)) return {};
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      throw new Error("not an object");
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    quarantineCorruptFile(file, err);
+    return {};
+  }
+}
+
+// THROWS on failure; agent-manager catches and logs (best-effort).
+export function saveTurnsInFlight(
+  store: Record<string, TurnInFlightRecord>,
+  file = TURNS_IN_FLIGHT_FILE,
+): void {
+  atomicWriteFileSync(file, JSON.stringify(store, null, 2));
+}
+
+/** Sanitize a filename: strip path components, replace unsafe chars, fallback to hash. */
+export function sanitizeFilename(name: string): string {
+  const base = name.replace(/.*[/\\]/, "");
+  const clean = base.replace(/[^a-zA-Z0-9.\-_ ]/g, "_");
+  return clean || "file";
+}
+
+/** Save a file buffer to disk. Returns an Attachment object or null on failure. */
+export function saveFile(
+  agentId: string,
+  data: Buffer,
+  mediaType: string,
+  originalName: string,
+): Attachment | null {
+  try {
+    if (data.length > MAX_UPLOAD_BYTES) return null;
+
+    const dir = join(LOGS_DIR, agentId, "files");
+    mkdirSync(dir, { recursive: true });
+
+    let filename = sanitizeFilename(originalName);
+    let filepath = join(dir, filename);
+
+    // If file with same name and content exists, reuse it (same upload repeated).
+    // If same name but different content, add a numeric suffix.
+    if (existsSync(filepath)) {
+      const existingHash = createHash("sha256")
+        .update(readFileSync(filepath))
+        .digest("hex");
+      const newHash = createHash("sha256").update(data).digest("hex");
+      if (existingHash === newHash) {
+        return { filename, originalName, mediaType, size: data.length };
+      }
+      const dot = filename.lastIndexOf(".");
+      const stem = dot > 0 ? filename.slice(0, dot) : filename;
+      const ext = dot > 0 ? filename.slice(dot) : "";
+      let i = 2;
+      while (existsSync(filepath)) {
+        filename = `${stem}_${i}${ext}`;
+        filepath = join(dir, filename);
+        i++;
+      }
+    }
+
+    writeFileSync(filepath, data);
+    return { filename, originalName, mediaType, size: data.length };
+  } catch (err) {
+    console.error("Failed to save file:", err);
+    return null;
+  }
+}
+
+/** Resolve a filename to its disk path, or null if invalid/missing. */
+export function getFilePath(agentId: string, filename: string): string | null {
+  // Block path traversal.
+  if (/[/\\]/.test(filename) || /[/\\]/.test(agentId)) return null;
+  if (filename === "." || filename === "..") return null;
+  const filePath = join(LOGS_DIR, agentId, "files", filename);
+  if (existsSync(filePath)) return filePath;
+  const legacyPath = join(LOGS_DIR, agentId, "images", filename);
+  return existsSync(legacyPath) ? legacyPath : null;
+}

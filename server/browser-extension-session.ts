@@ -1,0 +1,1793 @@
+import { hostFor } from "./member-hosts.ts";
+import { selectorSyntaxFailure } from "./browser-selector-errors";
+import {
+  addFileChunk,
+  BrowserUploadError,
+  browserUploadExtraMs,
+  fileInputSink,
+  setSinkFile,
+  openBrowserUpload,
+  type BrowserUpload,
+  type UploadedFile,
+} from "./browser-upload";
+import type {
+  Browser,
+  Dialog,
+  Frame,
+  Page,
+  Request,
+  Response,
+} from "playwright-core";
+import {
+  readBrowserFrames,
+  MissingSelectorError,
+  resolveBrowserFrame,
+  StalledWaitError,
+  withinDeadline,
+} from "./browser-frames";
+import {
+  CHECK_REASON,
+  CLICK_REASON,
+  SELECT_REASON,
+  checkHitTarget,
+  checkNotPerformedReason,
+  clickNotPerformedReason,
+  firstMatchingOption,
+  watchNavigation,
+} from "./browser-input";
+import { browserExtensionTransport } from "./browser-extension-transport";
+import {
+  FENCE_CEILING_MS,
+  type ExtensionConnection,
+  type OfflineOffer,
+} from "./browser-extension-bridge";
+import {
+  commitsErrorPage,
+  errorPageWaitMs,
+} from "./browser-extension-bridge-helpers";
+import { httpOrigin, officePageRefused } from "./browser-office-gate";
+import {
+  EXTENSION_MUTE_PACKAGE,
+  extensionOutdated,
+} from "../shared/browser-extension-protocol";
+import {
+  EXTENSION_MAX_BYTES,
+  type BrowserExtensionService,
+} from "./browser-extension-service";
+import type { BrowserExtensionStore } from "./browser-extension-store";
+import {
+  BROWSER_ACTION_DEADLINE_MS,
+  parseBrowserParams,
+  describeShot,
+  MAX_TEXT_CHARS,
+  MAX_SNAPSHOT_CHARS,
+  type BrowserDialog,
+  type BrowserResult,
+} from "./browser-actions";
+
+// The dialog policy of the action that runs now. A dialog that opens while no
+// action runs stays open for the member.
+type ActionDialogs = {
+  accept: boolean;
+  acceptUsed: boolean;
+  records: BrowserDialog[];
+  answers: Promise<void>[];
+};
+
+type Session = {
+  actor: string;
+  // The member whose browser it is.
+  member: string;
+  signal: AbortSignal;
+  browser: Browser;
+  transport: ReturnType<typeof browserExtensionTransport>;
+  page: Page;
+  pages: Page[];
+  parents: Map<Page, Page>;
+  opened: boolean;
+  dialogs?: ActionDialogs;
+  // Playwright left a dialog open between actions. 1.62 kept one it did not
+  // answer and refused to evaluate on that page after the member answered it;
+  // 1.64 drops it at Chrome's close event (checked 2026-11-11), and 1.65.1
+  // keeps the same handler. The retire stays as a guard.
+  heldDialog?: boolean;
+};
+const failure = (
+  code:
+    | "browser_target_required"
+    | "browser_not_paired"
+    | "browser_offline"
+    | "browser_control_ended"
+    | "action_failed"
+    | "action_timeout",
+  error: string,
+): BrowserResult => ({ ok: false, status: 500, code, error });
+const OFFICE_REFUSED =
+  'Browser control refuses an Isomux office page that the member who offered this tab did not offer. Go to another page, or ask that member to offer a tab that shows this page. If that tab already shows as offered, they must turn Use this tab off and on again for it. The new offer has a new target: use action "tabs" to find it.';
+// The page data of a refused office page never reaches the agent: no url,
+// title, text, snapshot, screenshot or dialog.
+const officeRefused = (): BrowserResult => ({
+  ok: false,
+  status: 403,
+  code: "office_page_refused",
+  error: OFFICE_REFUSED,
+});
+const ended = () =>
+  failure(
+    "browser_control_ended",
+    "Browser control ended; pending outcomes may be unknown",
+  );
+// This action's own timeout. respond() sends every one through
+// settleTimeout, which picks the copy after the drain grace.
+export const TIMED_OUT_ERROR =
+  "The browser action timed out; its outcome may be unknown. Control remains on. Inspect the page before retrying.";
+const timedOutResult = () => failure("action_timeout", TIMED_OUT_ERROR);
+// This action's own timeout, while its commands still run.
+export const STILL_SETTLING_ERROR =
+  "The browser action timed out and is still settling; its outcome may be unknown. Control remains on. Wait until it settles, and then inspect the page before retrying.";
+const stillSettlingResult = () =>
+  failure("action_timeout", STILL_SETTLING_ERROR);
+// A fence before this action dispatched anything: only an earlier action's
+// outcome is unknown.
+export const NOT_SENT_ERROR =
+  "This browser action was not sent: the previous action is still settling, and only its outcome is unknown. Control remains on. Inspect the page after it settles before retrying.";
+const notSentResult = () => failure("action_timeout", NOT_SENT_ERROR);
+// How long a read, or a goto that loaded, waits for the page's title with no
+// command in flight. Then the page gave Playwright no script context, which
+// a longer wait does not change (task 6950c897).
+export const PAGE_ANSWER_MS = 5000;
+// A page load older than this can no longer make a goto wait (the gap is at
+// most a few seconds), so its record goes.
+const LOAD_RECORD_MS = 60_000;
+// The longest text that fill types key by key.
+const KEYED_FILL_CHARS = 40;
+// What one typed key costs beyond its delay: the round trip of its key events
+// to Chrome, generously.
+const KEY_ROUND_TRIP_MS = 50;
+// An in-page goto that starts no navigation in this time goes through
+// Page.navigate instead: Chrome held the script, or the page cancelled the
+// navigation.
+const IN_PAGE_START_MS = 1000;
+const PAGE_UNANSWERED_ERROR = `The page did not answer within ${PAGE_ANSWER_MS / 1000} s. Control remains on. It may still be loading: try once more. If it fails again, use another tab.`;
+class PageUnansweredError extends Error {}
+// A scoped read whose selector matches no element (task f63edd81).
+// The upload's chunks did not make the whole file in the page.
+const UPLOAD_INCOMPLETE_ERROR =
+  "The file did not arrive whole in the browser. The input did not change.";
+export const MISSING_SELECTOR_ERROR = `The page was not read: ${CLICK_REASON.missing}.`;
+// A command whose answer from Chrome was over EXTENSION_MAX_BYTES.
+export const ANSWER_TOO_LARGE_ERROR = `The page's answer was over ${EXTENSION_MAX_BYTES / 1024 / 1024} MiB, too large to send. Control remains on. Read a smaller part of the page.`;
+// The first line of an error, sorted into a class for the log. The message
+// itself can carry page data and never reaches a log.
+const ERROR_CLASSES: [RegExp, string][] = [
+  [/strict mode violation/, "strict"],
+  [/\bnet::ERR_/, "net"],
+  [/interrupted by another navigation/, "navigation_interrupted"],
+  [/[Ff]rame (?:was|has been) detached/, "frame_detached"],
+  [/has been closed|Target closed/, "closed"],
+  [/Offer a tab with Allow agent control/, "not_assigned"],
+  [/Protocol error/, "protocol"],
+];
+const errorClass = (error: unknown): string => {
+  const first =
+    error instanceof Error ? error.message.split("\n", 1)[0] : String(error);
+  return ERROR_CLASSES.find(([pattern]) => pattern.test(first))?.[1] ?? "other";
+};
+// An out-of-date extension may not offer its tabs again after a restart, so
+// this replaces the promise that offers come back.
+type OutdatedBrowser = { name: string; store: boolean };
+// Chrome updates a store install by itself; an unpacked one needs the
+// manager. The unpacked line goes last.
+const outdatedNote = (browsers: OutdatedBrowser[]) => {
+  const names = (store: boolean) =>
+    browsers
+      .filter((b) => b.store === store)
+      .map((b) => b.name)
+      .join(", ");
+  return [
+    names(true) &&
+      `The extension in ${names(true)} is out of date; the Chrome Web Store updates it.`,
+    names(false) &&
+      `The extension in ${names(false)} is out of date: ask your manager to update it in Integrations → Browser Use.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+const offlineError = (outdated: OutdatedBrowser[]) =>
+  "No paired Chrome browser is online. " +
+  (outdated.length
+    ? outdatedNote(outdated)
+    : "If the office just restarted, try again in a minute: offers come back with the same targets.");
+const offline = (outdated: OutdatedBrowser[]) =>
+  failure("browser_offline", offlineError(outdated));
+// Where an agent with no tab of its own can still open one.
+const OPEN_ELSEWHERE =
+  'Another member\'s browser lets you open a tab: pass its id as "browser" (see agentTabBrowsers in action "tabs").';
+const withOpenElsewhere = (error: string, elsewhere: boolean) =>
+  elsewhere ? `${error} ${OPEN_ELSEWHERE}` : error;
+// Tabs that a connection loss took: their browser offers them again with the
+// same targets when it reconnects (task 79c264b7).
+const heldOffline = (offers: OfflineOffer[], whose: "This" | "Your") => {
+  const names = [...new Set(offers.map((o) => `${o.browser} (${o.member})`))];
+  const browsers =
+    names.length === 1
+      ? names[0]
+      : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  const one = offers.length === 1;
+  const oneBrowser = names.length === 1;
+  return failure(
+    "browser_offline",
+    `${whose} ${one ? "tab is" : "tabs are"} in the ${oneBrowser ? "browser" : "browsers"} ${browsers}, which ${oneBrowser ? "is" : "are"} offline. When ${oneBrowser ? "it reconnects" : "they reconnect"}, ${one ? "the tab comes back with the same target" : "the tabs come back with the same targets"}: try again in a minute.`,
+  );
+};
+const NOT_OFFERED =
+  'This target is no longer offered. Use action "tabs" to find the current targets; a tab offered again has a new target.';
+const NO_TAB_OPEN_OWN =
+  'You have no tab. Open your own: {"action":"open","url":"https://..."}.';
+const OFFER_A_TAB =
+  "Open the Chrome extension popup on an HTTP(S) tab, choose Agents that include this agent, and turn on Use this tab.";
+const AGENT_TABS_OFF =
+  'Your manager\'s browser does not let agents open tabs. In your ask, give the member the choice: turn on "Open their own tabs" in the extension popup, offer you a tab, or do the steps themselves.';
+const agentTabsOutdated = (browsers: OutdatedBrowser[]) =>
+  `${outdatedNote(browsers)} An updated extension can let agents open tabs.`;
+const muteOutdated = (browsers: OutdatedBrowser[]) =>
+  `${outdatedNote(browsers)} An updated extension can mute tabs.`;
+// playwright-core takes most of a second to load, so the office loads it at
+// the first browser session, not at boot.
+let playwright: Promise<typeof import("playwright-core")> | undefined;
+const loadPlaywright = () =>
+  (playwright ??= import("playwright-core").catch((error: unknown) => {
+    playwright = undefined;
+    throw error;
+  }));
+const SETTLEMENT_GRACE_MS = 1000;
+// Time an input's checks leave for the response, and the time a settle leaves
+// for reading the title.
+const INPUT_RESERVE_MS = 1500;
+const TITLE_RESERVE_MS = 500;
+const MAX_DIALOG_MESSAGE = 2000;
+// How long a check waits for a control to take the state after its click.
+const CHECK_SETTLE_MS = 3000;
+const CHECK_POLL_MS = 100;
+const PLAYWRIGHT_CLOSED_TARGET =
+  "Target page, context or browser has been closed";
+// Pace and input of a person (task 806eadc5).
+const PAGE_NOT_LOADED = "The page did not load.";
+// A goto to another page of the current origin runs in the page, so that the
+// site sees the headers of a link click (Sec-Fetch-Site same-origin and a
+// Referer). An opaque origin never does, and a hash change on the same
+// document stays with page.goto.
+const inPageGoto = (current: string, url: string): boolean => {
+  const from = httpOrigin(current);
+  if (from === undefined || from !== httpOrigin(url)) return false;
+  const base = (href: string) => {
+    const parsed = new URL(href);
+    parsed.hash = "";
+    return parsed.href;
+  };
+  return base(current) !== base(url) || new URL(url).hash === "";
+};
+// Navigates the page with location.assign and waits for its load. A failed
+// load rejects as page.goto does. A navigation that the page cancels goes
+// through page.goto. False when the page ends on Chrome's error page.
+async function gotoInPage(
+  page: Page,
+  url: string,
+  timeout: number,
+): Promise<boolean> {
+  const main = page.mainFrame();
+  const navigated = main.waitForNavigation({ waitUntil: "load", timeout });
+  navigated.catch(() => {});
+  let started!: () => void;
+  const start = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const onRequest = (request: Request) => {
+    if (request.isNavigationRequest() && request.frame() === main) started();
+  };
+  // A load that finishes with no new document (a 204 or 205) ends the goto
+  // as Chrome ends page.goto: aborted.
+  let committed = false;
+  let abort!: (error: Error) => void;
+  const noCommit = new Promise<never>((_, reject) => {
+    abort = reject;
+  });
+  noCommit.catch(() => {});
+  const onNavigated = (frame: Frame) => {
+    if (frame !== main) return;
+    committed = true;
+    started();
+  };
+  const onFinished = (request: Request) => {
+    if (
+      !committed &&
+      request.isNavigationRequest() &&
+      request.frame() === main &&
+      (status === 204 || status === 205)
+    )
+      abort(new Error("net::ERR_ABORTED"));
+  };
+  // The status of the last main-frame response: an aborted load after a 2xx
+  // with content is a download, which page.goto reports as no page load.
+  let status: number | undefined;
+  const onResponse = (response: Response) => {
+    const request = response.request();
+    if (request.isNavigationRequest() && request.frame() === main)
+      status = response.status();
+  };
+  page.on("request", onRequest);
+  page.on("framenavigated", onNavigated);
+  page.on("response", onResponse);
+  page.on("requestfinished", onFinished);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Chrome can hold the script while another navigation is on its way;
+    // then, and when the page cancels the navigation, page.goto runs. A held
+    // script runs in the old document only.
+    let failed: { error: unknown } | undefined;
+    void page
+      .evaluate((href) => window.location.assign(href), url)
+      .catch((error: unknown) => {
+        // The new document can replace the page before evaluate answers.
+        if (
+          !(error instanceof Error) ||
+          !error.message.includes("Execution context was destroyed")
+        )
+          failed = { error };
+      });
+    const cancelled = await Promise.race([
+      start.then(() => false),
+      navigated.then(
+        () => false,
+        () => false,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), IN_PAGE_START_MS);
+      }),
+    ]);
+    if (cancelled && failed) throw failed.error;
+    if (cancelled) await page.goto(url, { waitUntil: "load", timeout });
+    else
+      await Promise.race([
+        noCommit,
+        navigated.catch((error: unknown) => {
+          if (
+            error instanceof Error &&
+            error.message.includes("net::ERR_ABORTED") &&
+            status !== undefined &&
+            status >= 200 &&
+            status < 300 &&
+            status !== 204 &&
+            status !== 205
+          )
+            throw new Error("Download is starting");
+          throw error;
+        }),
+      ]);
+  } finally {
+    page.off("requestfinished", onFinished);
+    clearTimeout(timer);
+    page.off("request", onRequest);
+    page.off("framenavigated", onNavigated);
+    page.off("response", onResponse);
+  }
+  return !page.url().startsWith("chrome-error:");
+}
+// The network error code on an error's first line.
+const netError = (error: unknown): string | undefined =>
+  error instanceof Error
+    ? /\bnet::ERR_[A-Z0-9_]+/.exec(error.message.split("\n", 1)[0])?.[0]
+    : undefined;
+// Runs a goto. One that fails with a network error returns once Chrome has
+// committed its error page, or at a bound, so that the commit cannot
+// interrupt the next goto.
+async function afterErrorPage<T>(
+  page: Page,
+  deadline: number,
+  goto: () => Promise<T>,
+): Promise<T> {
+  const main = page.mainFrame();
+  const committed = Promise.withResolvers<void>();
+  const onNavigated = (frame: Frame) => {
+    if (frame === main && frame.url().startsWith("chrome-error:"))
+      committed.resolve();
+  };
+  page.on("framenavigated", onNavigated);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await goto();
+  } catch (error) {
+    const code = netError(error);
+    if (code !== undefined && commitsErrorPage(code))
+      await Promise.race([
+        committed.promise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, errorPageWaitMs(deadline));
+        }),
+      ]);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    page.off("framenavigated", onNavigated);
+  }
+}
+// Text that fill types key by key: short, printable ASCII.
+const keyedText = (text: string): boolean =>
+  text.length > 0 &&
+  text.length <= KEYED_FILL_CHARS &&
+  /^[\x20-\x7e]*$/.test(text);
+// Runs in the page: a plain text field with the focus, typed key by key. An
+// autocomplete box would send a request per key.
+function keyedField(element: Element): boolean {
+  if (!element.matches(":focus")) return false;
+  const auto = element.getAttribute("aria-autocomplete");
+  if (
+    element.getAttribute("role") === "combobox" ||
+    (auto !== null && auto !== "none")
+  )
+    return false;
+  if (element instanceof HTMLTextAreaElement) return !element.readOnly;
+  return (
+    element instanceof HTMLInputElement &&
+    !element.readOnly &&
+    !element.hasAttribute("list") &&
+    ["text", "email", "url", "tel", "password"].includes(element.type)
+  );
+}
+const notPerformed = (action: "click" | "select", reason: string) =>
+  failure(
+    "action_failed",
+    action === "click"
+      ? `The click was not performed: ${reason}.`
+      : `The option was not selected: ${reason}.`,
+  );
+const notChecked = (wanted: boolean, reason: string) =>
+  failure(
+    "action_failed",
+    `The control was not ${wanted ? "checked" : "unchecked"}: ${reason}.`,
+  );
+// A dialog that opens while an action runs is answered at once. One that
+// opens between actions stays open for the member: the listener only keeps
+// Playwright from closing it, which it does without catching a failed answer,
+// and that ends the server process.
+function answerDialog(owner: Session, dialog: Dialog): void {
+  const action = owner.dialogs;
+  if (!action) {
+    owner.heldDialog = true;
+    return;
+  }
+  const type = dialog.type();
+  const accept =
+    type === "beforeunload" || (action.accept && !action.acceptUsed);
+  if (action.accept && type !== "beforeunload") action.acceptUsed = true;
+  const record: BrowserDialog = {
+    type,
+    message: dialog.message().slice(0, MAX_DIALOG_MESSAGE),
+    accepted: false,
+  };
+  const answered = (accept ? dialog.accept() : dialog.dismiss()).then(
+    () => {
+      record.accepted = accept;
+    },
+    () => {},
+  );
+  action.records.push(record);
+  action.answers.push(answered);
+}
+type Resolved = {
+  connection: ExtensionConnection;
+  grant: string;
+  target: string;
+  offerOrigin: string | undefined;
+};
+const same = (a: Resolved | undefined, b: Resolved | undefined): boolean =>
+  a?.connection === b?.connection && a?.grant === b?.grant;
+
+// Only what the sessions read, so a test fake is typed without a cast.
+export type ExtensionSessionService = Pick<
+  BrowserExtensionService,
+  "bridge" | "outdatedBrowsers"
+> & { store: Pick<BrowserExtensionStore, "paired"> };
+
+// Human pace for agent input (task 806eadc5). Each value is drawn per use.
+export type BrowserPace = {
+  // Mouse-down to mouse-up of a click.
+  pressMs?: () => number;
+  // The least time from a page load to the next goto on the same origin.
+  gapMs?: () => number;
+  // The time between two keys of a field typed key by key.
+  keyDelayMs?: () => number;
+};
+const DEFAULT_PACE: Required<BrowserPace> = {
+  pressMs: () => 50 + Math.random() * 70,
+  gapMs: () => 2000 + Math.random() * 3000,
+  keyDelayMs: () => 80,
+};
+
+export class ExtensionBrowserSessions {
+  private sessions = new Map<string, Session>();
+  private queues = new Map<string, Promise<unknown>>();
+  constructor(
+    private service: ExtensionSessionService,
+    private owner: (agent: string) => string | undefined,
+    private mayUse: (member: string, agent: string) => boolean,
+    private actionDeadline: () => number = () => BROWSER_ACTION_DEADLINE_MS,
+    private fenceCeiling: () => number = () => FENCE_CEILING_MS,
+    private pageAnswer: () => number = () => PAGE_ANSWER_MS,
+    pace: BrowserPace = {},
+  ) {
+    this.pace = { ...DEFAULT_PACE, ...pace };
+  }
+  private pace: Required<BrowserPace>;
+  // Per offer handle (unique across browsers), each origin's last page load:
+  // the end of an action during which a main-frame navigation request went
+  // to it.
+  private loads = new Map<string, Map<string, number>>();
+  private recordLoads(target: string, origins: Iterable<string>): void {
+    const now = performance.now();
+    for (const [handle, byOrigin] of this.loads) {
+      for (const [origin, at] of byOrigin)
+        if (now - at > LOAD_RECORD_MS) byOrigin.delete(origin);
+      if (!byOrigin.size) this.loads.delete(handle);
+    }
+    for (const origin of origins) {
+      let byOrigin = this.loads.get(target);
+      if (!byOrigin)
+        this.loads.set(target, (byOrigin = new Map<string, number>()));
+      byOrigin.set(origin, now);
+    }
+  }
+  // A goto to the origin of the tab's last page load waits until a gap of
+  // gapMs has passed since that load.
+  private async paceGoto(target: string, url: string): Promise<void> {
+    const origin = httpOrigin(url);
+    const at =
+      origin === undefined ? undefined : this.loads.get(target)?.get(origin);
+    if (at === undefined) return;
+    const wait = at + this.pace.gapMs() - performance.now();
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+  private end(key: string): void {
+    const session = this.sessions.get(key);
+    if (!session) return;
+    this.sessions.delete(key);
+    void session.browser.close().catch(() => {});
+  }
+  stop(): void {
+    for (const key of this.sessions.keys()) this.end(key);
+  }
+  // A client that is stuck goes, and the next action attaches a fresh one.
+  // The bridge drops the client first: its close rejects every hung
+  // Playwright call, while browser.close() can itself wait on Chrome.
+  private retire(
+    key: string,
+    connection: ExtensionConnection,
+    grant: string,
+    cause: string,
+  ): void {
+    connection.retireClient(grant, cause);
+    this.end(key);
+  }
+  run(agent: string, body: unknown): Promise<BrowserResult> {
+    const params = parseBrowserParams(body);
+    if (!params.ok) return Promise.resolve(params);
+    // The manager: its browsers come first, and its state answers when no
+    // browser offers the agent a tab. Other members' browsers can offer too.
+    const member = this.owner(agent);
+    const bridge = this.service.bridge;
+    if (params.action === "open") return this.open(member, agent, params);
+    if (params.action === "tabs") {
+      const tabs = bridge.targets(member, agent);
+      const outdated = member ? this.service.outdatedBrowsers(member) : [];
+      const openable = bridge.agentTabBrowsers(member, agent);
+      if (!tabs.length && !openable.length) {
+        const lost = bridge.offlineOwn(agent);
+        if (lost.length) return Promise.resolve(heldOffline(lost, "Your"));
+        if (!member || !this.service.store.paired(member))
+          return Promise.resolve(
+            failure("browser_not_paired", "No Chrome browser is paired"),
+          );
+        if (!this.mayUse(member, agent)) return Promise.resolve(ended());
+        if (!bridge.connections(member).length)
+          return Promise.resolve(offline(outdated));
+      }
+      return Promise.resolve({
+        ok: true,
+        url: "",
+        title: "",
+        tabs,
+        ...(outdated.length
+          ? { outdatedBrowsers: outdated.map((b) => b.name) }
+          : {}),
+        ...(openable.length ? { agentTabBrowsers: openable } : {}),
+        canOpenTabs: bridge.mayOpen(member, agent),
+      });
+    }
+    const targetRequired = () =>
+      Promise.resolve(
+        failure(
+          "browser_target_required",
+          'Several tabs are offered. Use action "tabs", then pass the chosen target with the browser action.',
+        ),
+      );
+    if (!params.target) {
+      // While a browser of the agent's own tabs is offline, an action
+      // without a target picks only what it could pick with it online: the
+      // own tab tier comes first, so no other tab takes it.
+      const lost = bridge.offlineOwn(agent);
+      if (lost.length) {
+        const own = bridge
+          .targets(member, agent)
+          .some(
+            ({ scope }) =>
+              (scope.kind === "agent" || scope.kind === "opened") &&
+              scope.agentId === agent,
+          );
+        return own
+          ? targetRequired()
+          : Promise.resolve(heldOffline(lost, "Your"));
+      }
+      if (bridge.ambiguous(member, agent)) return targetRequired();
+    }
+    // The connection and grant are bound here. A queued action never moves to
+    // another browser when an offer disappears or a new one takes precedence.
+    const queued = bridge.resolve(member, agent, params.target);
+    const key = queued
+      ? `${queued.connection.generation}:${queued.grant}`
+      : agent;
+    const previous = this.queues.get(key) ?? Promise.resolve();
+    const work = previous
+      .catch(() => {})
+      .then(async (): Promise<BrowserResult> => {
+        if (this.owner(agent) !== member) return ended();
+        if (!queued) {
+          // A target that a connection loss took: the answer is about that
+          // browser, whoever manages the agent.
+          const lost = this.lostTab(agent, params.target);
+          if (lost) return lost;
+          if (!member)
+            return params.action === "close"
+              ? { ok: true, url: "", title: "", closed: true }
+              : params.target
+                ? failure("browser_control_ended", NOT_OFFERED)
+                : failure("browser_not_paired", "No Chrome browser is paired");
+          if (!this.mayUse(member, agent)) return ended();
+        }
+        if (!same(bridge.resolve(member, agent, params.target), queued))
+          return ended();
+        return this.extensionAction(member, agent, body, key, queued);
+      });
+    this.queues.set(key, work);
+    void work
+      .finally(() => {
+        if (this.queues.get(key) === work) this.queues.delete(key);
+      })
+      .catch(() => {});
+    return work;
+  }
+  // When no offer resolves: the tab of the target in a browser that a
+  // connection loss took. Without a target, run() answered before the queue.
+  private lostTab(agent: string, target?: string): BrowserResult | undefined {
+    if (target === undefined) return undefined;
+    const offer = this.service.bridge.offline(target, agent);
+    return offer ? heldOffline([offer], "This") : undefined;
+  }
+  // A new tab in a browser that lets agents open tabs, then a goto on it. A
+  // goto that fails closes the tab again.
+  private async open(
+    member: string | undefined,
+    agent: string,
+    params: Extract<ReturnType<typeof parseBrowserParams>, { ok: true }>,
+  ): Promise<BrowserResult> {
+    const bridge = this.service.bridge;
+    const url = params.url!.href;
+    if (officePageRefused(url, undefined, bridge.offices.all()))
+      return officeRefused();
+    const opened = await bridge.open(member, agent, params.browser);
+    if (!opened.ok) {
+      // Without a browser named, open tries every browser of the manager
+      // that lets agents open tabs, so the ones left are other members'.
+      const elsewhere =
+        params.browser === undefined &&
+        bridge.agentTabBrowsers(member, agent).length > 0;
+      switch (opened.code) {
+        case "browser_offline":
+          if (!member || !this.service.store.paired(member))
+            return failure(
+              "browser_not_paired",
+              withOpenElsewhere("No Chrome browser is paired.", elsewhere),
+            );
+          return failure(
+            "browser_offline",
+            withOpenElsewhere(
+              offlineError(this.service.outdatedBrowsers(member)),
+              elsewhere,
+            ),
+          );
+        case "agent_tabs_off": {
+          const outdated = member
+            ? this.service.outdatedBrowsers(member, true)
+            : [];
+          const all = member ? bridge.connections(member).length : 0;
+          return {
+            ok: false,
+            status: 409,
+            code: "agent_tabs_off",
+            error: withOpenElsewhere(
+              outdated.length && outdated.length === all
+                ? agentTabsOutdated(outdated)
+                : AGENT_TABS_OFF,
+              elsewhere,
+            ),
+          };
+        }
+        case "browser_target_required":
+          return failure(
+            "browser_target_required",
+            `Several browsers let you open a tab: ${(opened.browsers ?? [])
+              .map((b) => `${b.browser} (id ${b.id}, ${b.member})`)
+              .join(
+                ", ",
+              )}. Pass the id of one as "browser". Use action "tabs" to list them in agentTabBrowsers.`,
+          );
+        case "invalid_request":
+          return {
+            ok: false,
+            status: 400,
+            code: "invalid_request",
+            error:
+              'No browser with that id or name lets you open a tab. Use action "tabs" to list them in agentTabBrowsers.',
+          };
+        default:
+          return failure(
+            "action_failed",
+            "The browser could not open a tab. Try again, or ask the member to offer you a tab.",
+          );
+      }
+    }
+    const goto = await this.run(agent, {
+      action: "goto",
+      url,
+      target: opened.target,
+    });
+    if (!goto.ok) {
+      await this.run(agent, { action: "close", target: opened.target });
+      return goto;
+    }
+    return {
+      ...goto,
+      target: opened.target,
+      browser: opened.browser,
+      member: opened.member,
+    };
+  }
+
+  private async extensionAction(
+    member: string | undefined,
+    agent: string,
+    body: unknown,
+    key: string,
+    bound: Resolved | undefined,
+  ): Promise<BrowserResult> {
+    const params = parseBrowserParams(body);
+    if (!params.ok) return params;
+    // The wait comes before the deadline starts, and before every check, so
+    // the checks see the state after it.
+    if (params.action === "goto" && bound)
+      await this.paceGoto(bound.target, params.url!.href);
+    const actionMs = this.actionDeadline();
+    const actionStarted = performance.now();
+    if (!bound) {
+      const bridge = this.service.bridge;
+      // No tab to act on: point the agent to a tab it may open itself
+      // before the member is asked to offer one.
+      const elsewhere = bridge.agentTabBrowsers(member, agent).length > 0;
+      // A target came from a paired browser, so the answer is about it.
+      if (params.target && (!member || !this.service.store.paired(member)))
+        return failure("browser_control_ended", NOT_OFFERED);
+      if (!member || !this.service.store.paired(member))
+        return failure(
+          "browser_not_paired",
+          withOpenElsewhere("No Chrome browser is paired.", elsewhere),
+        );
+      const outdated = this.service.outdatedBrowsers(member);
+      if (!bridge.connections(member).length)
+        return failure(
+          "browser_offline",
+          withOpenElsewhere(offlineError(outdated), elsewhere),
+        );
+      return failure(
+        "browser_control_ended",
+        (params.target
+          ? NOT_OFFERED
+          : bridge.mayOpen(member, agent)
+            ? NO_TAB_OPEN_OWN
+            : withOpenElsewhere(OFFER_A_TAB, elsewhere)) +
+          (outdated.length ? " " + outdatedNote(outdated) : ""),
+      );
+    }
+    const { connection, grant, target } = bound;
+    let session = this.sessions.get(key);
+    if (
+      session &&
+      (session.signal.aborted ||
+        !session.browser.isConnected() ||
+        session.member !== connection.memberId)
+    ) {
+      this.end(key);
+      session = undefined;
+    }
+    // fence: the check that refused this action.
+    const notSent = (fence: string) => {
+      console.info(
+        "[browser-extension] " +
+          JSON.stringify({
+            reason: "not_sent",
+            action: params.action,
+            generation: connection.generation,
+            assignment: grant,
+            fence,
+            pending: connection.pendingCount(grant),
+          }),
+      );
+      return notSentResult();
+    };
+    if (
+      params.action === "goto" &&
+      officePageRefused(
+        params.url!.href,
+        bound.offerOrigin,
+        this.service.bridge.offices.all(),
+      )
+    )
+      return officeRefused();
+    if (params.action === "close") {
+      this.end(key);
+      connection.revoke(agent, target);
+      return { ok: true, url: "", title: "", closed: true };
+    }
+    if (params.action === "mute") {
+      const tab = this.service.bridge
+        .targets(member, agent)
+        .find((t) => t.target === target);
+      if (
+        extensionOutdated(connection.extensionPackage, EXTENSION_MUTE_PACKAGE)
+      )
+        return failure(
+          "action_failed",
+          muteOutdated([
+            { name: tab?.browser ?? "", store: connection.storeInstall },
+          ]),
+        );
+      try {
+        const muted = await connection.mute(grant, params.muted!);
+        return {
+          ok: true,
+          url: tab?.url ?? "",
+          title: tab?.title ?? "",
+          target,
+          muted,
+        };
+      } catch {
+        return connection.offered(agent, target) === grant
+          ? failure(
+              "action_failed",
+              "Chrome did not change the tab's sound. Try again.",
+            )
+          : ended();
+      }
+    }
+    // Playwright would wait on the refused page until the action timeout.
+    if (params.action !== "goto" && connection.officeGated(grant))
+      return officeRefused();
+    if (!(await connection.waitForRecovery(grant, actionMs))) {
+      return connection.offered(agent, target) === grant
+        ? notSent("recovery_wait")
+        : ended();
+    }
+    if (session && (session.signal.aborted || !session.browser.isConnected())) {
+      this.end(key);
+      session = undefined;
+    }
+    if (connection.fenced(grant)) return notSent("settling");
+    if (connection.pendingCount(grant)) {
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        connection.drain(grant),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(resolve, SETTLEMENT_GRACE_MS);
+        }),
+      ]);
+      clearTimeout(drainTimer);
+      if (connection.pendingCount(grant)) return notSent("pending");
+    }
+    // An open dialog blocks every command on its page. The member may have
+    // opened it, so no action answers it.
+    const open = connection.openDialogs(grant);
+    if (open.length)
+      return {
+        ...failure(
+          "action_failed",
+          "A JavaScript dialog is open on the page. Ask the member to answer it in Chrome, then try again.",
+        ),
+        dialogs: open.map((dialog) => ({
+          type: dialog.type,
+          message: dialog.message.slice(0, MAX_DIALOG_MESSAGE),
+          accepted: false,
+        })),
+      };
+    if (session?.heldDialog) {
+      this.retire(key, connection, grant, "held_dialog");
+      session = undefined;
+    }
+    if (session && session.actor !== agent) {
+      // One client at a time per grant. Its immutable actor retires with it;
+      // delayed old-client commands cannot borrow the next caller's access.
+      // A close that waits on Chrome must not hold the grant's queue: after
+      // the grace the transport closes, which ends the client at once.
+      this.sessions.delete(key);
+      const old = session;
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        old.browser.close().catch(() => {}),
+        new Promise<void>((resolve) => {
+          closeTimer = setTimeout(resolve, SETTLEMENT_GRACE_MS);
+        }),
+      ]);
+      clearTimeout(closeTimer);
+      old.transport.close();
+      session = undefined;
+      if (connection.pendingCount(grant)) return notSent("actor_change");
+    }
+    // A client cannot set up a refused office page: the gate refuses its
+    // setup commands. A goto leaves the page through the bridge first, and a
+    // client that sat on the page goes. So does a client that attached while
+    // the page was refused behind a popup: it never set the page up, and
+    // would hang on it. The bridge drops the client at once, so the next
+    // attach does not wait on its close.
+    const leaving = params.action === "goto" && connection.officeGated(grant);
+    if (session && (leaving || connection.leafUnset(grant))) {
+      this.retire(
+        key,
+        connection,
+        grant,
+        leaving ? "leaving_office" : "leaf_unset",
+      );
+      session = undefined;
+    }
+    // The file opens before the deadline is set: its size extends it. The
+    // operation closes it when it settles.
+    let upload: BrowserUpload | undefined;
+    if (params.action === "upload") {
+      try {
+        // Read as the host of the agent's manager.
+        upload = await openBrowserUpload(params.path!, hostFor(member));
+      } catch (error) {
+        if (!(error instanceof BrowserUploadError)) throw error;
+        return {
+          ok: false,
+          status: 400,
+          code: "invalid_request",
+          error: error.message,
+        };
+      }
+    }
+    const started = performance.now();
+    const deadline =
+      actionStarted +
+      actionMs +
+      (upload ? browserUploadExtraMs(upload.size) : 0);
+    let operationSettled = false;
+    let phase = "start";
+    let inputsAtClick: number | undefined;
+    const diagnostic = (reason: string) =>
+      console.info(
+        "[browser-extension] " +
+          JSON.stringify({
+            reason,
+            action: params.action,
+            elapsedMs: Math.round(performance.now() - started),
+            generation: connection.generation,
+            assignment: grant,
+            pending: connection.pendingCount(grant),
+            operationSettled,
+            phase,
+            dispatched:
+              session && inputsAtClick !== undefined
+                ? session.transport.inputs > inputsAtClick
+                : undefined,
+          }),
+      );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let policy: { session: Session; dialogs: ActionDialogs } | undefined;
+    // The origins that got a main-frame navigation request during the
+    // action, whatever its outcome: each is a page load for the pace.
+    const reached = new Set<string>();
+    let stopLoadWatch: (() => void) | undefined;
+    let transport: ReturnType<typeof browserExtensionTransport> | undefined;
+    let timedOut = false;
+    let debuggerDetached = false;
+    const detachedResult = () =>
+      failure(
+        "action_failed",
+        "The Chrome debugger detached; the action outcome is unknown.",
+      );
+    let timeoutWinner = "client_closed";
+    let interrupt!: (result: BrowserResult) => void;
+    const interrupted = new Promise<BrowserResult>((resolve) => {
+      interrupt = resolve;
+    });
+    let watched: AbortSignal | undefined;
+    const onEnd = () => {
+      timedOut = true;
+      if (valid() && connection.isRecovering(grant)) {
+        debuggerDetached = true;
+        this.end(key);
+        interrupt(detachedResult());
+      } else if (valid()) interrupt(timedOutResult());
+      else {
+        this.end(key);
+        interrupt(ended());
+      }
+    };
+    const watchEnd = (signal: AbortSignal) => {
+      watched = signal;
+      signal.addEventListener("abort", onEnd, { once: true });
+      if (signal.aborted) onEnd();
+    };
+    const valid = () =>
+      this.owner(agent) === member &&
+      same(this.service.bridge.resolve(member, agent, params.target), bound);
+    if (session) watchEnd(session.signal);
+    const task = async (): Promise<BrowserResult> => {
+      if (leaving) {
+        phase = "leave";
+        await connection.leaveOffice(grant, params.url!.href, deadline);
+      }
+      if (!session) {
+        // Load before the transport exists: it is assigned at once and must
+        // not wait on the import before Playwright attaches its handlers.
+        const { chromium } = await loadPlaywright();
+        transport = browserExtensionTransport(connection, agent, true, target);
+        watchEnd(transport.signal);
+        const browser = await chromium.connectOverCDP(transport, {
+          noDefaults: true,
+          timeout: actionMs,
+        });
+        if (!valid()) {
+          await browser.close();
+          return ended();
+        }
+        const context = browser.contexts()[0];
+        const page = context.pages()[0];
+        if (!page) {
+          await browser.close();
+          return ended();
+        }
+        session = {
+          actor: agent,
+          member: connection.memberId,
+          signal: transport.signal,
+          browser,
+          transport,
+          page,
+          pages: [page],
+          parents: new Map(),
+          opened: false,
+        };
+        const owned = session;
+        this.sessions.set(key, session);
+        page.on("dialog", (dialog) => answerDialog(owned, dialog));
+        const adoptPopup = (popup: Page) => {
+          // The bridge has already bound the popup to this assignment.
+          owned.pages.push(popup);
+          popup.on("dialog", (dialog) => answerDialog(owned, dialog));
+          owned.page = popup;
+          void popup.opener().then((opener) => {
+            if (opener && owned.pages.includes(opener))
+              owned.parents.set(popup, opener);
+          });
+          popup.on("close", () => {
+            owned.pages = owned.pages.filter(
+              (p) => p !== popup && !p.isClosed(),
+            );
+            if (owned.page !== popup && !owned.page.isClosed()) return;
+            let parent = owned.parents.get(popup);
+            while (parent?.isClosed()) parent = owned.parents.get(parent);
+            owned.page = parent ?? page;
+          });
+        };
+        for (const popup of context.pages().slice(1)) adoptPopup(popup);
+        context.on("page", adoptPopup);
+        browser.on("disconnected", () => {
+          if (this.sessions.get(key) === owned) {
+            this.sessions.delete(key);
+          }
+        });
+      }
+      if (!valid()) {
+        this.end(key);
+        return ended();
+      }
+      if (timedOut) return timedOutResult();
+      const dialogs: ActionDialogs = {
+        accept: params.dialog === "accept",
+        acceptUsed: false,
+        records: [],
+        answers: [],
+      };
+      session.dialogs = dialogs;
+      policy = { session, dialogs };
+      const timeout = actionMs;
+      const page = session.page;
+      const onRequest = (request: Request) => {
+        if (
+          !request.isNavigationRequest() ||
+          request.frame() !== page.mainFrame()
+        )
+          return;
+        const origin = httpOrigin(request.url());
+        if (origin !== undefined) reached.add(origin);
+      };
+      page.on("request", onRequest);
+      stopLoadWatch = () => page.off("request", onRequest);
+      const closedTarget = (error: unknown) =>
+        error instanceof Error &&
+        error.message.includes(PLAYWRIGHT_CLOSED_TARGET);
+      const waitForClose = (closedPage: Page) =>
+        new Promise<boolean>((resolve) => {
+          const onClose = () => {
+            cleanup();
+            resolve(true);
+          };
+          const timer = setTimeout(
+            () => {
+              cleanup();
+              resolve(false);
+            },
+            Math.max(1, deadline - performance.now()),
+          );
+          const cleanup = () => {
+            clearTimeout(timer);
+            closedPage.off("close", onClose);
+          };
+          closedPage.on("close", onClose);
+          if (closedPage.isClosed()) onClose();
+        });
+      let mouseReleasesAtClick: number | undefined;
+      const frame =
+        params.framePath &&
+        params.action !== "snapshot" &&
+        params.action !== "text"
+          ? resolveBrowserFrame(page.mainFrame(), params.framePath)
+          : undefined;
+      const element = frame?.locator(params.selector!);
+      let uploaded: UploadedFile | undefined;
+      let selected: string[] | undefined;
+      let checked: boolean | undefined;
+      let loading = false;
+      // The input outcome stays separate from the settle: a settle that runs
+      // out sets loading, it never turns a dispatched input into a failure.
+      const inputThenSettle = async (input: () => Promise<unknown>) => {
+        const main = page.mainFrame();
+        const watch = watchNavigation(
+          page,
+          frame && frame !== main ? [main, frame] : [main],
+        );
+        try {
+          phase = "input";
+          await input();
+          phase = "settle";
+          if (!timedOut)
+            loading = !(await watch.settle(deadline - TITLE_RESERVE_MS));
+        } finally {
+          watch.dispose();
+        }
+      };
+      const inputBudget = () => Math.max(1, deadline - performance.now());
+      switch (params.action) {
+        case "goto":
+          // After a leave the page is already on its way to the URL.
+          if (leaving) await page.waitForLoadState("load", { timeout });
+          else if (inPageGoto(page.url(), params.url!.href)) {
+            const url = params.url!.href;
+            if (
+              !(await afterErrorPage(page, deadline, () =>
+                gotoInPage(page, url, timeout),
+              ))
+            )
+              return failure("action_failed", PAGE_NOT_LOADED);
+          } else {
+            const url = params.url!.toString();
+            await afterErrorPage(page, deadline, () =>
+              page.goto(url, { waitUntil: "load", timeout }),
+            );
+          }
+          session.opened = true;
+          break;
+        case "click": {
+          const options = {
+            noWaitAfter: true,
+            // Mouse-down to mouse-up, as a person holds a press.
+            delay: this.pace.pressMs(),
+            timeout: Math.max(
+              1,
+              deadline - INPUT_RESERVE_MS - performance.now(),
+            ),
+          };
+          const inputs = session.transport.inputs;
+          inputsAtClick = inputs;
+          mouseReleasesAtClick = session.transport.mouseReleases;
+          try {
+            // One Playwright click: actionability, then one dispatch. With
+            // noWaitAfter Playwright neither retries after the dispatch nor
+            // waits for a navigation. An ok result means that the click was
+            // dispatched at the target's position after it passed
+            // actionability, not that the page applied it.
+            await inputThenSettle(() =>
+              element
+                ? element.click(options)
+                : page.click(params.selector!, options),
+            );
+          } catch (error) {
+            // A self-closing popup can close before Playwright resolves the
+            // click. Recover only after mouse-up was handed to the bridge.
+            if (
+              closedTarget(error) &&
+              session.transport.mouseReleases > mouseReleasesAtClick
+            ) {
+              if (!(await waitForClose(page))) throw error;
+              if (!valid()) return ended();
+              if (session.page === page || session.page.isClosed()) throw error;
+              break;
+            }
+            // No Input command left the transport: nothing was dispatched.
+            if (
+              error instanceof Error &&
+              error.name === "TimeoutError" &&
+              session.transport.inputs === inputs
+            ) {
+              diagnostic("click_not_performed");
+              return notPerformed(
+                "click",
+                clickNotPerformedReason(error.message),
+              );
+            }
+            throw error;
+          }
+          break;
+        }
+        case "select": {
+          const select = element ?? page.locator(params.selector!).first();
+          phase = "check";
+          let enabled: boolean;
+          try {
+            enabled = await select.isEnabled({
+              timeout: Math.max(
+                1,
+                deadline - INPUT_RESERVE_MS - performance.now(),
+              ),
+            });
+          } catch (error) {
+            if (error instanceof Error && error.name === "TimeoutError")
+              return notPerformed("select", SELECT_REASON.missing);
+            throw error;
+          }
+          if (!enabled) return notPerformed("select", SELECT_REASON.disabled);
+          const checkBudget = () =>
+            Math.max(1, deadline - INPUT_RESERVE_MS - performance.now());
+          const option = await firstMatchingOption(
+            select,
+            params.value !== undefined
+              ? { value: params.value }
+              : { label: params.label! },
+            checkBudget,
+          );
+          if (!option) return notPerformed("select", SELECT_REASON.noOption);
+          // selectOption would wait on this option until the deadline. An
+          // inconclusive check leaves the choice to selectOption, whose
+          // timeout keeps the unknown outcome.
+          if (
+            option !== "inconclusive" &&
+            !(await option.isEnabled({ timeout: checkBudget() }))
+          )
+            return notPerformed("select", SELECT_REASON.optionDisabled);
+          if (timedOut) return timedOutResult();
+          // Forced past the visibility check, so that a native select hidden
+          // under a styled control works. The disabled check above is a
+          // separate round trip.
+          await inputThenSettle(async () => {
+            selected = await select.selectOption(
+              params.value !== undefined
+                ? { value: params.value }
+                : { label: params.label! },
+              { force: true, timeout: inputBudget() },
+            );
+          });
+          break;
+        }
+        case "check": {
+          const control = element ?? page.locator(params.selector!).first();
+          const wanted = params.checked!;
+          const checkBudget = () =>
+            Math.max(1, deadline - INPUT_RESERVE_MS - performance.now());
+          phase = "check";
+          let enabled: boolean;
+          try {
+            enabled = await control.isEnabled({ timeout: checkBudget() });
+          } catch (error) {
+            if (error instanceof Error && error.name === "TimeoutError")
+              return notChecked(wanted, CHECK_REASON.missing);
+            throw error;
+          }
+          // force skips Playwright's own enabled check.
+          if (!enabled) return notChecked(wanted, CHECK_REASON.disabled);
+          // A control with no box cannot take a click. The bridge hides the
+          // CDP error that tells Playwright so, and setChecked would retry
+          // its scroll until the deadline.
+          if (!(await control.boundingBox({ timeout: checkBudget() })))
+            return notChecked(wanted, CHECK_REASON.hidden);
+          try {
+            // A control already in the wanted state gets no input and no
+            // hit-target check.
+            if (
+              (await control.isChecked({ timeout: checkBudget() })) === wanted
+            ) {
+              checked = wanted;
+              break;
+            }
+          } catch (error) {
+            const reason =
+              error instanceof Error && error.name !== "TimeoutError"
+                ? checkNotPerformedReason(error.message)
+                : undefined;
+            if (!reason) throw error;
+            return notChecked(wanted, reason);
+          }
+          // force skips Playwright's hit-target check, so the topmost element
+          // at the control's centre gets the click. Only an element that
+          // belongs to the control may get it.
+          const hit = await control.evaluate(checkHitTarget, undefined, {
+            timeout: checkBudget(),
+          });
+          if (hit !== "control") {
+            diagnostic("check_not_performed");
+            return notChecked(
+              wanted,
+              hit === "covered" ? CHECK_REASON.covered : CHECK_REASON.outside,
+            );
+          }
+          if (timedOut) return timedOutResult();
+          inputsAtClick = session.transport.inputs;
+          try {
+            // Forced past the visibility and hit-target checks, so that a
+            // native input under its own styled cover works.
+            await inputThenSettle(async () => {
+              try {
+                await control.setChecked(wanted, {
+                  force: true,
+                  timeout: inputBudget(),
+                });
+              } catch (error) {
+                if (
+                  !(error instanceof Error) ||
+                  checkNotPerformedReason(error.message) !==
+                    CHECK_REASON.unchanged
+                )
+                  throw error;
+                // A switch can set its state only after its own request
+                // returns. Wait for it; a second click would toggle it back.
+                const windowEnd = Math.min(
+                  performance.now() + CHECK_SETTLE_MS,
+                  deadline - INPUT_RESERVE_MS,
+                );
+                for (;;) {
+                  if (timedOut || !valid()) throw error;
+                  const left = windowEnd - performance.now();
+                  if (left <= 0) throw error;
+                  try {
+                    if (
+                      (await control.isChecked({
+                        timeout: Math.max(1, left),
+                      })) === wanted
+                    )
+                      break;
+                  } catch {
+                    throw error;
+                  }
+                  await new Promise((resolve) =>
+                    setTimeout(resolve, CHECK_POLL_MS),
+                  );
+                }
+              }
+              checked = await control.isChecked({ timeout: inputBudget() });
+            });
+          } catch (error) {
+            const reason =
+              error instanceof Error && error.name !== "TimeoutError"
+                ? checkNotPerformedReason(error.message)
+                : undefined;
+            if (!reason) throw error;
+            diagnostic(
+              reason === CHECK_REASON.unchanged
+                ? "check_unchanged"
+                : "check_not_performed",
+            );
+            return notChecked(wanted, reason);
+          }
+          break;
+        }
+        case "fill": {
+          // A frame selector stays strict; a page selector takes its first
+          // match, as page.fill does.
+          const field = element ?? page.locator(params.selector!).first();
+          const text = params.text!;
+          const keyDelay = this.pace.keyDelayMs();
+          // Keys go to the focused element: a field that cannot take the
+          // focus (disabled, hidden) gets one fill, which waits until it is
+          // editable.
+          if (
+            keyedText(text) &&
+            // Keys that would outlast the deadline give way to one fill.
+            text.length * (keyDelay + KEY_ROUND_TRIP_MS) <=
+              inputBudget() - INPUT_RESERVE_MS &&
+            (await field.focus({ timeout: inputBudget() }).then(() =>
+              field.evaluate(keyedField, undefined, {
+                timeout: inputBudget(),
+              }),
+            ))
+          ) {
+            // Keys replace a selected value; a clear would send a Delete.
+            if (await field.inputValue({ timeout: inputBudget() }))
+              await field.selectText({ timeout: inputBudget() });
+            await field.pressSequentially(text, {
+              delay: keyDelay,
+              timeout: inputBudget(),
+            });
+            // An input mask or a script rewrote the keys: set the text.
+            if ((await field.inputValue({ timeout: inputBudget() })) !== text)
+              await field.fill(text, { timeout: inputBudget() });
+          } else await field.fill(text, { timeout });
+          break;
+        }
+        case "upload": {
+          const file = upload!;
+          // The element check keeps the base budget: a missing selector
+          // fails as in any other action.
+          const sink = await (
+            element ?? page.locator(params.selector!)
+          ).evaluateHandle(fileInputSink, undefined, {
+            timeout: Math.max(1, actionStarted + actionMs - performance.now()),
+          });
+          try {
+            // One command per chunk, each inside one extension frame. The
+            // input does not change until every byte is in the page.
+            for await (const chunk of file.chunks()) {
+              if (!valid()) return ended();
+              if (timedOut) return timedOutResult();
+              await sink.evaluate(addFileChunk, chunk);
+            }
+            if (!valid()) return ended();
+            if (timedOut) return timedOutResult();
+            const whole = await sink.evaluate(setSinkFile, {
+              name: file.name,
+              mimeType: file.mimeType,
+              size: file.size,
+            });
+            if (!whole)
+              return failure("action_failed", UPLOAD_INCOMPLETE_ERROR);
+          } finally {
+            void sink.dispose().catch(() => {});
+          }
+          uploaded = {
+            name: file.name,
+            mimeType: file.mimeType,
+            size: file.size,
+          };
+          break;
+        }
+        case "press":
+          if (element) await element.press(params.key!, { timeout });
+          else if (params.selector)
+            await page.press(params.selector, params.key!, { timeout });
+          else await page.keyboard.press(params.key!);
+          break;
+      }
+      if (timedOut) return timedOutResult();
+      // A read, or a goto that loaded, waits at most pageAnswer for a title
+      // with no command in flight. After an input the new document can still
+      // be on its way, so the title read keeps the deadline.
+      const answerBound =
+        params.action === "text" ||
+        params.action === "snapshot" ||
+        params.action === "screenshot" ||
+        params.action === "goto";
+      const readTitle = async (page: Page) => {
+        const read = page.title();
+        if (answerBound) {
+          const bound = Math.min(
+            this.pageAnswer(),
+            deadline - performance.now(),
+          );
+          try {
+            return await withinDeadline(read, bound);
+          } catch (error) {
+            if (
+              !(error instanceof StalledWaitError) ||
+              performance.now() >= deadline
+            )
+              throw error;
+            if (!connection.pendingCount(grant))
+              throw new PageUnansweredError();
+          }
+        }
+        return withinDeadline(read, deadline - performance.now());
+      };
+      let current: Page;
+      let title: string;
+      let metadataRetry = false;
+      for (;;) {
+        if (!valid()) return ended();
+        if (metadataRetry && performance.now() >= deadline)
+          throw new (await loadPlaywright()).errors.TimeoutError(
+            "Browser metadata deadline reached",
+          );
+        current = session.page;
+        if (current.isClosed()) throw new Error("Selected browser page closed");
+        try {
+          // title() has no timeout of its own.
+          title = await readTitle(current);
+        } catch (error) {
+          if (
+            !closedTarget(error) ||
+            (params.action === "click" &&
+              session.transport.mouseReleases <= mouseReleasesAtClick!)
+          )
+            throw error;
+          if (!(await waitForClose(current))) throw error;
+          if (!valid()) return ended();
+          if (session.page === current) throw error;
+          metadataRetry = true;
+          continue;
+        }
+        // A close can also follow a successful title read. Select the live
+        // parent before reading its URL or any text, snapshot or screenshot.
+        if (current.isClosed()) {
+          await waitForClose(current);
+          if (!valid()) return ended();
+          if (session.page === current)
+            throw new Error("Selected browser page closed");
+          metadataRetry = true;
+          continue;
+        }
+        break;
+      }
+      const url = current.url();
+      const result: BrowserResult = {
+        ok: true,
+        target,
+        url,
+        title,
+        ...(uploaded ? { uploaded } : {}),
+        ...(selected ? { selected } : {}),
+        ...(checked !== undefined ? { checked } : {}),
+        ...(loading ? { loading: true } : {}),
+      };
+      if (params.action === "text")
+        result.text = await readBrowserFrames(
+          current.mainFrame(),
+          "text",
+          MAX_TEXT_CHARS,
+          timeout,
+          params,
+        );
+      if (params.action === "snapshot")
+        result.snapshot = await readBrowserFrames(
+          current.mainFrame(),
+          "snapshot",
+          MAX_SNAPSHOT_CHARS,
+          timeout,
+          params,
+        );
+      if (params.action === "screenshot") {
+        result.png = await current.screenshot({
+          fullPage: params.fullPage === true,
+          timeout,
+        });
+        Object.assign(result, describeShot(url));
+      }
+      if (dialogs.answers.length) {
+        let wait: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.all(dialogs.answers),
+          new Promise<void>((resolve) => {
+            wait = setTimeout(
+              resolve,
+              Math.max(0, deadline - performance.now()),
+            );
+          }),
+        ]);
+        clearTimeout(wait);
+      }
+      if (dialogs.records.length)
+        result.dialogs = dialogs.records.map((record) => ({ ...record }));
+      if (!valid()) {
+        this.end(key);
+        return ended();
+      }
+      if (timedOut) return timedOutResult();
+      return result;
+    };
+    // The action promise can reject before Chrome finishes the underlying CDP
+    // command. Keep that work fenced independently of the caller's response.
+    // Read before task() starts: it runs to its first await at once, and a
+    // command refused in that tick must count.
+    const refusals = connection.officeRefusals(grant);
+    const tooLarge = connection.answersTooLarge(grant);
+    // A gate that closes during the action ends it: Playwright would wait on
+    // the refused page until the action timeout, with no command in flight.
+    // Ending the client stops the action's retries from landing on the page
+    // the agent goes to next; its transport closes at once, also while the
+    // client still connects. Interrupt first: the abort runs onEnd.
+    const stopGateWatch = connection.onGateClose(grant, () => {
+      if (!connection.officeGated(grant)) return;
+      interrupt(officeRefused());
+      const live = this.sessions.get(key)?.transport ?? transport;
+      this.end(key);
+      live?.close();
+    });
+    // An answer too large to relay does not get smaller on a retry: the
+    // action ends now, and its client goes so that Playwright stops retrying.
+    const stopTooLargeWatch = connection.onAnswerTooLarge(grant, () => {
+      interrupt(failure("action_failed", ANSWER_TOO_LARGE_ERROR));
+      this.retire(key, connection, grant, "answer_too_large");
+    });
+    const operation = task().finally(() => {
+      operationSettled = true;
+      void upload?.close().catch(() => {});
+    });
+    // retire: why the client is stuck (a wait outlived its own timeout or had
+    // none), so that it goes once the timed-out work settles.
+    const settleTimeout = async (
+      winner: string,
+      retire = winner === "watchdog_timeout" ? winner : undefined,
+    ): Promise<BrowserResult> => {
+      if (!valid()) return ended();
+      timedOut = true;
+      diagnostic(winner);
+      const stop =
+        params.action === "goto"
+          ? connection.stopLoading(grant).catch(() => {})
+          : Promise.resolve();
+      // The fence holds the attached client until the work settles. Work
+      // that never settles fences it only until the ceiling.
+      const fence = connection.fence(
+        grant,
+        SETTLEMENT_GRACE_MS + this.fenceCeiling(),
+        () => {
+          diagnostic("fence_ceiling");
+          this.retire(key, connection, grant, "fence_ceiling");
+        },
+      );
+      const settled = Promise.all([operation.catch(() => {}), stop])
+        .then(() => connection.drain(grant))
+        .then(() => {
+          diagnostic("drain_completed");
+          if (!fence.held()) return;
+          if (retire) this.retire(key, connection, grant, retire);
+          fence.lift();
+        });
+      let grace: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        settled,
+        new Promise<void>((resolve) => {
+          grace = setTimeout(resolve, SETTLEMENT_GRACE_MS);
+        }),
+      ]);
+      clearTimeout(grace);
+      if (!valid()) return ended();
+      // A client that closed leaves no fence, but its commands may still run.
+      const busy = fence.held() || connection.pendingCount(grant) > 0;
+      if (busy) diagnostic("drain_exceeded");
+      return busy ? stillSettlingResult() : timedOutResult();
+    };
+    const respond = async (): Promise<BrowserResult> => {
+      try {
+        const result = await Promise.race([
+          operation,
+          interrupted,
+          new Promise<BrowserResult>((resolve) => {
+            timer = setTimeout(
+              () => {
+                timeoutWinner = "watchdog_timeout";
+                timedOut = true;
+                resolve(timedOutResult());
+              },
+              Math.max(0, deadline - performance.now()) + SETTLEMENT_GRACE_MS,
+            );
+          }),
+        ]);
+        if (debuggerDetached) return valid() ? detachedResult() : ended();
+        if (!result.ok && result.code === "action_timeout")
+          return await settleTimeout(timeoutWinner);
+        return result;
+      } catch (error) {
+        if (!valid()) return ended();
+        if (debuggerDetached) return detachedResult();
+        // Nothing is in flight, so nothing needs a fence: the client goes
+        // now and the next action gets a fresh one.
+        if (error instanceof PageUnansweredError) {
+          this.retire(key, connection, grant, "page_unanswered");
+          return failure("action_failed", PAGE_UNANSWERED_ERROR);
+        }
+        if (error instanceof MissingSelectorError)
+          return failure("action_failed", MISSING_SELECTOR_ERROR);
+        // The bridge failed a command whose answer was too large to relay.
+        if (connection.answersTooLarge(grant) > tooLarge)
+          return failure("action_failed", ANSWER_TOO_LARGE_ERROR);
+        if (error instanceof StalledWaitError)
+          return await settleTimeout("operation_timeout", "stalled_wait");
+        if (
+          (error instanceof Error && error.name === "TimeoutError") ||
+          connection.pendingTimedOut(grant)
+        )
+          return await settleTimeout("operation_timeout");
+        if (!session) transport?.close();
+        if (session && !session.browser.isConnected()) return ended();
+        if (error instanceof BrowserUploadError)
+          return {
+            ok: false,
+            status: 400,
+            code: "invalid_request",
+            error: error.message,
+          };
+        const syntax = params.selector
+          ? selectorSyntaxFailure(error)
+          : undefined;
+        if (syntax) return syntax;
+        const net = params.action === "goto" ? netError(error) : undefined;
+        if (net)
+          return failure("action_failed", `The page did not load (${net}).`);
+        console.info(
+          "[browser-extension] " +
+            JSON.stringify({
+              reason: "action_failed",
+              action: params.action,
+              errorName: error instanceof Error ? error.name : typeof error,
+              errorClass: errorClass(error),
+            }),
+        );
+        return failure("action_failed", "The Chrome browser action failed");
+      }
+    };
+    // A failure keeps the dialogs that its action opened.
+    const withDialogs = (result: BrowserResult): BrowserResult =>
+      !result.ok && policy?.dialogs.records.length
+        ? {
+            ...result,
+            dialogs: policy.dialogs.records.map((record) => ({ ...record })),
+          }
+        : result;
+    try {
+      const result = await respond();
+      // A clean action that left the office page stays ok, even when
+      // Playwright's own commands on the office document were refused.
+      if (
+        connection.officeGated(grant) ||
+        (!result.ok && connection.officeRefusals(grant) > refusals)
+      )
+        return officeRefused();
+      return withDialogs(result);
+    } finally {
+      stopLoadWatch?.();
+      if (reached.size) this.recordLoads(target, reached);
+      stopGateWatch();
+      stopTooLargeWatch();
+      watched?.removeEventListener("abort", onEnd);
+      clearTimeout(timer);
+      // A dialog that opens after the response gets no accept and no record.
+      if (policy && policy.session.dialogs === policy.dialogs)
+        policy.session.dialogs = undefined;
+    }
+  }
+}

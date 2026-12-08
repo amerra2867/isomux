@@ -1,0 +1,529 @@
+import {
+  notedAuditTargets,
+  notedPromptContent,
+  notedAuditMember,
+  withAuditContext,
+} from "../audit-context.ts";
+import type { ExecutorAudit } from "./audit.ts";
+// HTTP executor. The single pipeline that consumes the typed route
+// table for the migrated /api surface. Given a matched route + a resolved
+// identity, it runs:
+//
+//   authorize(route.auth) -> route preconditions -> idempotency.run(handler) -> render
+//
+// ORDER MATTERS: authorize + preconditions run on EVERY
+// call and are NEVER cached, so a transient permission / last-owner / invite-
+// ownership change re-evaluates on a retry. Idempotency wraps ONLY the handler,
+// and only for a MUTATING method carrying an Idempotency-Key; GETs and keyless
+// requests run uncached. Error results are surfaced as a throw inside the
+// idempotency wrapper so failures are never cached (a retry re-runs).
+//
+// SEPARATION: the executor is ignorant of managers / auth internals. It depends
+// only on the slim ExecutorDeps (guardDeps, idempotency, the opId->handler map,
+// the precondition enforcer map). Resource handlers receive a RouteHandlerContext
+// and return a typed HandlerResult; the executor owns the wire envelope, status
+// codes, and idempotency-response storage. See
+// internal-docs/generic-runtime-refactor.md -> Conventions (Error envelope,
+// Idempotency, Two-stage authorization, Double-signal).
+
+import type { RouteAuth, RoutePrecondition } from "./table.ts";
+import type { RouteMatch } from "./match.ts";
+import type { Identity } from "../identity/index.ts";
+import { passesRouteStageOne, authorize } from "../identity/dispatch.ts";
+import { agentWriteRefusal } from "../identity/agent-fit.ts";
+import { memberReachRefusal } from "../identity/member-reach.ts";
+import { routeAllowedByLimits } from "../../shared/api-token-limits.ts";
+import {
+  ALLOW,
+  FORBIDDEN,
+  type AuthzOutcome,
+  type GuardDeps,
+} from "../identity/guards.ts";
+import type { IdempotencyCache } from "../transport/idempotency.ts";
+import { readPlainTextForm } from "../../shared/plain-text-form.ts";
+
+// A typed union so resource handlers do not construct a Response; the executor
+// renders it (status, envelope, idempotency storage). `file` is for byte/stream
+// responses (agents.getFile); `response` is the one exception, for the browser
+// handshake of apps.mintSignIn only, whose plain-text bodies, 302 and
+// Referrer-Policy come from server/app-host-responses.ts, shared with the app
+// hosts. Everything else is JSON / no-content / an error envelope.
+export type HandlerErrorStatus =
+  | 400
+  | 401
+  | 403
+  | 404
+  | 405
+  | 409
+  | 413
+  | 415
+  | 422
+  | 429
+  | 500
+  | 501
+  | 502
+  | 503
+  | 504;
+export type HandlerResult =
+  | { kind: "json"; status?: number; body: unknown }
+  | {
+      kind: "bytes";
+      body: Uint8Array<ArrayBuffer>;
+      contentType: string;
+      headers?: Record<string, string>;
+    }
+  | { kind: "noContent" }
+  | { kind: "response"; response: Response }
+  | {
+      kind: "file";
+      path: string;
+      contentType: string;
+      headers?: Record<string, string>;
+    }
+  | {
+      kind: "error";
+      status: HandlerErrorStatus;
+      code: string;
+      message?: string;
+      // Extra fields spread into the envelope's `error` object alongside
+      // code/message - for a structured failure that must carry data past the
+      // envelope (e.g. the editor's 409 stale-save `currentMtime`).
+      detail?: Record<string, unknown>;
+    };
+
+// Convenience constructors so handlers stay terse and never hand-roll an
+// envelope shape.
+export const ok = (body: unknown, status?: number): HandlerResult => ({
+  kind: "json",
+  body,
+  status,
+});
+export const created = (body: unknown): HandlerResult => ({
+  kind: "json",
+  body,
+  status: 201,
+});
+export const noContent = (): HandlerResult => ({ kind: "noContent" });
+export const bytes = (
+  body: Uint8Array<ArrayBuffer>,
+  contentType: string,
+  headers?: Record<string, string>,
+): HandlerResult => ({ kind: "bytes", body, contentType, headers });
+// Byte/stream response (agents.getFile). The executor renders it via Bun.file();
+// the handler stays out of the Response-building business, same as the JSON ones.
+export const file = (
+  path: string,
+  contentType: string,
+  headers?: Record<string, string>,
+): HandlerResult => ({ kind: "file", path, contentType, headers });
+export const fail = (
+  status: HandlerErrorStatus,
+  code: string,
+  message?: string,
+  detail?: Record<string, unknown>,
+): HandlerResult => ({ kind: "error", status, code, message, detail });
+
+// What every resource handler / precondition sees. `body` is the parsed JSON
+// body (undefined for GET / multipart / empty); `rawBody` is the exact received
+// bytes (hashed for idempotency); `req` is passed through for the multipart
+// (upload) and file-streaming edges that need it directly.
+export interface RouteHandlerContext {
+  identity: Identity;
+  params: Record<string, string>;
+  body: unknown;
+  rawBody: string;
+  query: URLSearchParams;
+  req: Request;
+  // The caller's own cookie-session hash, supplied by the /api dispatch from the
+  // already-resolved auth result (NOT re-derived here - the executor stays a leaf
+  // carrying a string, never re-validating cookies). Present only for a cookie
+  // (USER) caller; absent for a bearer (agent/run) caller. Used by routes that
+  // act on the caller's OWN session (sessions.logout) and the logout lockout
+  // precondition; a route that doesn't need it simply ignores it.
+  callerSessionIdHash?: string;
+  // "mcp" when the request is a tool call of the /mcp endpoint
+  // (server/mcp-endpoint.ts), which dispatches each tool through this executor;
+  // "ask" when a member runs an ask's action (asks.runAction), whose ask id
+  // the audit row names.
+  via?: "mcp" | "ask";
+  askId?: string;
+  // "text" when the body was built from the text/plain form (its query and
+  // text), so a handler can tell a list parameter from a JSON array.
+  form?: "text";
+}
+
+export type RouteHandler = (
+  ctx: RouteHandlerContext,
+) => HandlerResult | Promise<HandlerResult>;
+
+// A precondition returns an error HandlerResult to REJECT, or null to PASS. It
+// is a live-state semantic check (not pure authz) and runs after authorize.
+export type PreconditionFn = (
+  ctx: RouteHandlerContext,
+) => HandlerResult | null | Promise<HandlerResult | null>;
+
+export interface ExecutorDeps {
+  audit: ExecutorAudit;
+  guardDeps: GuardDeps;
+  idempotency: IdempotencyCache;
+  handlers: ReadonlyMap<string, RouteHandler>;
+  preconditions: ReadonlyMap<RoutePrecondition, PreconditionFn>;
+}
+
+// Internal control-flow signal: a handler that returns an error result is thrown
+// as this inside the idempotency wrapper so the cache treats it as a failure
+// (evict, don't store) and a retry re-runs. Caught by executeRoute and rendered.
+class HandlerErrorSignal extends Error {
+  constructor(
+    public readonly result: Extract<HandlerResult, { kind: "error" }>,
+  ) {
+    super(result.code);
+    this.name = "HandlerErrorSignal";
+  }
+}
+
+const JSON_HEADERS = { "Content-Type": "application/json" } as const;
+
+// Render a HandlerResult to a Response. The ONLY place a /api Response is built.
+function render(result: HandlerResult): Response {
+  switch (result.kind) {
+    case "json":
+      return new Response(JSON.stringify(result.body), {
+        status: result.status ?? 200,
+        headers: JSON_HEADERS,
+      });
+    case "noContent":
+      return new Response(null, { status: 204 });
+    case "response":
+      return result.response;
+    case "bytes":
+      return new Response(result.body, {
+        status: 200,
+        headers: {
+          "Content-Type": result.contentType,
+          ...(result.headers ?? {}),
+        },
+      });
+    case "error":
+      return new Response(
+        JSON.stringify({
+          // Spread detail FIRST so the canonical code/message always win - a
+          // (future, user-influenced) detail key can never clobber them.
+          error: {
+            ...result.detail,
+            code: result.code,
+            message: result.message ?? result.code,
+          },
+        }),
+        { status: result.status, headers: JSON_HEADERS },
+      );
+    case "file":
+      return new Response(Bun.file(result.path), {
+        status: 200,
+        headers: {
+          "Content-Type": result.contentType,
+          ...(result.headers ?? {}),
+        },
+      });
+  }
+}
+
+// Build a standalone error Response in the /api envelope, for dispatch-entry
+// rejections (auth failures, an uncaught executor throw) that never reach a
+// handler. Keeps the {error:{code,message}} envelope defined in exactly ONE
+// place (render) so the entrypoint and the handlers can't drift.
+export function errorResponse(
+  status: HandlerErrorStatus,
+  code: string,
+  message?: string,
+): Response {
+  return render(fail(status, code, message));
+}
+
+// Map a route's declared auth to an AuthzOutcome. `capability` runs the full
+// two-stage authorize(); `authenticated` skips stage 1 (no capability gate) and
+// runs only the resource guard against the already-non-null identity; `public`
+// is unreachable here (served around the dispatcher) but kept total.
+//
+// Exported for the route-table contract tests, which walk EVERY route with a
+// given identity and would otherwise have to restate this mapping - and a test
+// that restates the thing it is checking stops checking it.
+export function runAuthorize(
+  auth: RouteAuth,
+  identity: Identity,
+  params: Record<string, string>,
+  body: unknown,
+  guardDeps: GuardDeps,
+): AuthzOutcome {
+  switch (auth.kind) {
+    case "public":
+      return ALLOW;
+    case "authenticated":
+      if (!passesRouteStageOne(auth, identity)) return FORBIDDEN;
+      return auth.resourceGuard({ identity, params, body, deps: guardDeps });
+    case "capability":
+      return authorize(
+        {
+          requiredCapability: auth.requiredCapability,
+          resourceGuard: auth.resourceGuard,
+        },
+        { identity, params, body, deps: guardDeps },
+      );
+  }
+}
+
+// The message of a refusal for `identity`'s limits: a member's pack, or an
+// API token's limits. Chat commands refuse with it too (task 79d755d7).
+export function limitsRefusalMessage(identity: Identity): string {
+  return identity.scope === "user"
+    ? "Your permission pack does not allow this action."
+    : "This API token's limits do not allow this action.";
+}
+
+// Whether `identity` may call `route` with these params: every check the
+// executor runs before the preconditions and the handler. Returns the refusal,
+// or null to go on. Exported so a handler can ask whether a caller passes
+// another route (memory writes follow agents.setInstructions).
+export function authorizeRoute(
+  route: RouteMatch["route"],
+  identity: Identity,
+  params: Record<string, string>,
+  body: unknown,
+  guardDeps: GuardDeps,
+): HandlerResult | null {
+  // A limited API token is refused a route outside its areas before any guard
+  // runs, so a refused call learns nothing about the resource. The detail names
+  // what to grant; the route-to-area map is public.
+  if (!routeAllowedByLimits(identity.apiTokenLimits, route.tokenArea)) {
+    return fail(
+      403,
+      "forbidden",
+      limitsRefusalMessage(identity),
+      typeof route.tokenArea === "object" ? { ...route.tokenArea } : undefined,
+    );
+  }
+
+  // A replies-only token writes to an agent only as a reply (a send, an abort
+  // or a queue cancel) and only once that agent wrote to it. Every other
+  // agent write is an order.
+  const tokenArea = route.tokenArea;
+  if (
+    identity.apiTokenLimits?.repliesOnly &&
+    typeof tokenArea === "object" &&
+    tokenArea.area === "agents" &&
+    tokenArea.level === "write" &&
+    !(
+      tokenArea.reply &&
+      guardDeps.apiTokenHeardFrom(identity.apiTokenId ?? "", params.id ?? "")
+    )
+  ) {
+    return fail(
+      403,
+      "forbidden",
+      "This API token may only reply to an agent that wrote to it.",
+      { area: "agents", level: "write", repliesOnly: true },
+    );
+  }
+
+  const authz = runAuthorize(route.auth, identity, params, body, guardDeps);
+  if (!authz.ok) return fail(authz.status, authz.code);
+
+  // A sender with a permission pack writes only to agents that fit inside it
+  // (server/identity/agent-fit.ts).
+  const refusal = agentWriteRefusal(identity, route, params, body, guardDeps);
+  if (refusal) return fail(refusal.status, refusal.code, refusal.message);
+  // A member with their own OS user reaches no office-user process
+  // (server/identity/member-reach.ts).
+  const reach = memberReachRefusal(identity, route, params, body, guardDeps);
+  if (reach) return fail(reach.status, reach.code, reach.message);
+  return null;
+}
+
+// Execute a matched route for a resolved (non-null) identity. The caller
+// (server/office-front-door.ts fetch handler) is responsible for resolving identity and for
+// only dispatching routes that have a registered handler.
+export async function executeRoute(
+  match: RouteMatch,
+  req: Request,
+  identity: Identity,
+  deps: ExecutorDeps,
+  // Per-request context the dispatch supplies alongside the identity. An options
+  // object (not a positional arg) so future request-context fields extend it
+  // without re-threading every call site.
+  opts?: {
+    callerSessionIdHash?: string;
+    via?: "mcp" | "ask";
+    askId?: string;
+  },
+): Promise<Response> {
+  const { route, params } = match;
+  const method = req.method;
+  const url = new URL(req.url);
+
+  // Public routes are the cookie-minting login/static surface and are served
+  // AROUND the dispatcher; if one is ever matched here, 404 rather than allow an
+  // unintended auth bypass.
+  if (route.auth.kind === "public") {
+    return render(fail(404, "not_found"));
+  }
+
+  // Read the body exactly once (skip GET/HEAD and multipart - multipart is
+  // consumed by the handler via req.formData()). A present-but-unparseable JSON
+  // body is a 400 before any auth, matching today's handlers. A route with
+  // plainText also takes a text/plain body (see shared/plain-text-form.ts); a
+  // malformed query on that form is a 422 before any auth, too.
+  const contentType = req.headers.get("content-type") ?? "";
+  const isMultipart = contentType.includes("multipart/form-data");
+  // A binary route (an image upload) reads `req` itself, after authorization,
+  // so an unauthorized caller never makes the server buffer its body.
+  const isBinary = route.body === "binary";
+  const isGet = method === "GET" || method === "HEAD";
+  let rawBody = "";
+  let body: unknown = undefined;
+  // What Idempotency-Key compares: the received bytes, or for the plain-text
+  // form the fields built from body and query, so a changed option conflicts.
+  let bodyFingerprint = "";
+  let textForm = false;
+  if (!isGet && !isMultipart && !isBinary) {
+    rawBody = await req.text();
+    bodyFingerprint = rawBody;
+    const form = route.plainText
+      ? readPlainTextForm(
+          route.plainText.params,
+          contentType,
+          url.search,
+          rawBody,
+        )
+      : ({ kind: "json" } as const);
+    if (form.kind === "error") {
+      return render(fail(form.status, form.code, form.message));
+    }
+    if (form.kind === "text") {
+      textForm = true;
+      body = form.body;
+      bodyFingerprint = JSON.stringify(form.body);
+    } else if (rawBody.length > 0) {
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        return render(
+          fail(400, "invalid_json", "Request body is not valid JSON"),
+        );
+      }
+    }
+  }
+
+  const ctx: RouteHandlerContext = {
+    identity,
+    params,
+    body,
+    rawBody,
+    query: url.searchParams,
+    req,
+    callerSessionIdHash: opts?.callerSessionIdHash,
+    via: opts?.via,
+    askId: opts?.askId,
+    ...(textForm ? { form: "text" as const } : {}),
+  };
+
+  const refused = authorizeRoute(route, identity, params, body, deps.guardDeps);
+  if (refused) return render(refused);
+
+  for (const pid of route.preconditions ?? []) {
+    const fn = deps.preconditions.get(pid);
+    if (!fn) {
+      // A declared precondition with no registered enforcer is a wiring gap, not
+      // a silent pass - fail closed so a contract test surfaces it.
+      throw new Error(
+        `executeRoute: no enforcer registered for precondition "${pid}" (route ${route.opId})`,
+      );
+    }
+    const outcome = await fn(ctx);
+    if (outcome) return render(outcome);
+  }
+
+  const handler = deps.handlers.get(route.opId);
+  if (!handler) return render(fail(404, "not_found"));
+
+  const idempotencyKey =
+    !isGet && !isMultipart && !isBinary
+      ? req.headers.get("Idempotency-Key")
+      : null;
+
+  try {
+    const outcome = await deps.idempotency.run<HandlerResult>(
+      {
+        identity,
+        method,
+        opId: route.opId,
+        idempotencyKey,
+        bodyFingerprint,
+      },
+      async () => {
+        const actor =
+          !isGet && route.audit?.owner !== "none"
+            ? deps.audit.actor(ctx)
+            : undefined;
+        const run = async () => {
+          const result = await handler(ctx);
+          if (result.kind === "error") throw new HandlerErrorSignal(result);
+          // Non-GET/HEAD routes declare write ownership or a read/bookkeeping exclusion.
+          // Keep the row INSIDE the
+          // idempotency callback: replay, conflict and errors must add no row.
+          // Values never enter the row, except a prompt's text after the write
+          // (notePromptContent). Multipart/binary have no field names.
+          if (!isGet && route.audit?.owner === "executor") {
+            const promptContent = notedPromptContent();
+            const member = notedAuditMember();
+            try {
+              deps.audit.write({
+                actor: actor!,
+                operation: route.opId,
+                targets: [
+                  ...new Set([
+                    ...route.audit.targets(ctx, result),
+                    ...notedAuditTargets(),
+                    // A member's run of an ask's action names the ask.
+                    ...(ctx.askId !== undefined ? [ctx.askId] : []),
+                  ]),
+                ],
+                fields:
+                  !isMultipart &&
+                  !isBinary &&
+                  body &&
+                  typeof body === "object" &&
+                  !Array.isArray(body)
+                    ? Object.keys(body)
+                    : [],
+                ...(promptContent !== undefined ? { promptContent } : {}),
+                ...(member ? { member } : {}),
+              });
+            } catch (error) {
+              console.error("[audit] could not record completed write", error);
+            }
+          }
+          return result;
+        };
+        return !isGet ? withAuditContext(actor!, route.opId, run) : run();
+      },
+    );
+    if (outcome.kind === "conflict") {
+      return render(
+        fail(
+          409,
+          "idempotency_conflict",
+          "Idempotency-Key reused with a different request body",
+        ),
+      );
+    }
+    const response = render(outcome.response);
+    if (outcome.kind === "replayed") {
+      response.headers.set("Idempotency-Replayed", "true");
+    }
+    return response;
+  } catch (err) {
+    if (err instanceof HandlerErrorSignal) return render(err.result);
+    console.error(`[executeRoute] ${route.opId} threw:`, err);
+    return render(fail(500, "internal"));
+  }
+}

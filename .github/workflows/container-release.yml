@@ -1,0 +1,147 @@
+name: Publish container
+
+on:
+  release:
+    types: [published]
+  # A probe: builds and checks both architectures and rehearses publication
+  # against a registry on the runner. It pushes nothing to ghcr.io.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A retry must finish checking the existing tag before another run can write it.
+concurrency:
+  group: container-release-${{ github.event.release.tag_name || format('probe-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  # One native build per architecture, with every image gate. No registry
+  # credentials; the gated image leaves the job only as a layout artifact.
+  image:
+    if: github.repository == 'nmamano/isomux'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      REVISION: ${{ github.sha }}
+      LOCAL_IMAGE: isomux:release-check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}
+          persist-credentials: false
+      - name: Check release identity
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          if [[ $GITHUB_EVENT_NAME == release ]]; then
+            [[ "$RELEASE_TAG" =~ ^v[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(\.[0-9]+)?$ ]]
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$REVISION"
+          fi
+      - name: Build committed production export
+        run: bash deploy/container/build.sh "$REVISION" "$LOCAL_IMAGE"
+      - name: Check image and Compose
+        run: |
+          python3 deploy/container/smoke.py "$LOCAL_IMAGE"
+          python3 deploy/container/compose-check.py "$LOCAL_IMAGE"
+      - name: Check version identity and write the image layout
+        shell: bash
+        run: |
+          if [[ $GITHUB_EVENT_NAME == release ]]; then identity=(--release "$RELEASE_TAG"); else identity=(--unreleased); fi
+          python3 scripts/container/publish.py layout ${{ matrix.arch }} "$RUNNER_TEMP/layout" "${identity[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layout-${{ matrix.arch }}
+          path: ${{ runner.temp }}/layout
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # The sole publisher: runs only after both architectures passed.
+  publish:
+    needs: image
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: layout-amd64
+          path: ${{ runner.temp }}/layout-amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: layout-arm64
+          path: ${{ runner.temp }}/layout-arm64
+      - name: Publish release index and record digest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/container/publish.py publish "$RUNNER_TEMP/layout-amd64" "$RUNNER_TEMP/layout-arm64"
+
+  # The probe's stand-in for publish: the same code into ghcr.io by digest,
+  # with no tag, so no user sees it; then the pulls a Docker office and a node
+  # make.
+  rehearse:
+    needs: image
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: layout-amd64
+          path: ${{ runner.temp }}/layout-amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: layout-arm64
+          path: ${{ runner.temp }}/layout-arm64
+      - name: Publish to ghcr.io by digest, with no tag
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/container/publish.py rehearse "$RUNNER_TEMP/layout-amd64" "$RUNNER_TEMP/layout-arm64" | tee "$RUNNER_TEMP/rehearsal"
+      - name: Pull the index as a Docker office and a node do
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=$(tail -n 1 "$RUNNER_TEMP/rehearsal")
+          [[ $reference =~ ^ghcr\.io/nmamano/isomux@sha256:[a-f0-9]{64}$ ]]
+          # Anonymous, as the public package is pulled.
+          docker pull "$reference"
+          docker image inspect "$reference" --format '{{json .RepoDigests}}' | jq -e --arg reference "$reference" 'index($reference) != null'
+          test "$(docker image inspect "$reference" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION"
+          docker run --rm --network=none --entrypoint bun "$reference" -e \
+            'import {getVersionInfo} from "./server/version.ts"; console.log(JSON.stringify(getVersionInfo()))' |
+            jq -e --arg commit "$REVISION" '.commit == $commit and .release == null'
+          test "$(docker run --rm --entrypoint uname "$reference" -m)" = x86_64
+          # Pulling the arm64 image checks its layers against its configuration.
+          # By its own digest: the classic store keeps one platform per reference.
+          arm64=$(docker buildx imagetools inspect --raw "$reference" |
+            jq -er '[.manifests[] | select(.platform.architecture == "arm64")] | if length == 1 then .[0].digest else error("arm64 image") end')
+          docker pull "ghcr.io/nmamano/isomux@$arm64"
+          test "$(docker image inspect "ghcr.io/nmamano/isomux@$arm64" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64

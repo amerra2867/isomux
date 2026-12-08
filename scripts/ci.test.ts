@@ -1,0 +1,700 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  BUN_TEST_CEILING_MS,
+  ceilingFor,
+  ciVerdict,
+  hasDocker,
+  killStage,
+  runPipeline,
+} from "./ci";
+
+const roots: string[] = [];
+const descendants: string[] = [];
+const CI = new URL("./ci.ts", import.meta.url).pathname;
+
+function alive(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] !== "Z";
+  } catch {
+    return false;
+  }
+}
+
+afterEach(() => {
+  for (const file of descendants.splice(0)) {
+    if (!existsSync(file)) continue;
+    const pid = Number(readFileSync(file, "utf8").trim());
+    // alive() is a reading from a moment ago: a descendant that exits between
+    // the check and the signal makes kill() throw ESRCH, which failed the test
+    // that happened to be running (full CI, 2026-09-12). A process that is
+    // already gone is what this hook wanted.
+    if (!alive(pid)) continue;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch (err) {
+      if ((err as { code?: string }).code !== "ESRCH") throw err;
+    }
+  }
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true });
+});
+
+async function fakeStep(
+  command: string[],
+  ceiling?: number,
+  missingExit = false,
+  fastTimers = false,
+  stage = "bun test",
+) {
+  const root = mkdtempSync(join(tmpdir(), "isomux-ci-test-"));
+  roots.push(root);
+  const log = join(root, "step.log");
+  const source = `
+    import { runStage } from ${JSON.stringify(CI)};
+    if (${fastTimers}) {
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (callback, delay, ...args) => realSetTimeout(callback, Math.min(delay, 600), ...args);
+    }
+    const result = await runStage(${JSON.stringify(stage)}, ${JSON.stringify(command)}, ${JSON.stringify(log)}, ${ceiling}${missingExit ? ", () => new Promise(() => {})" : ""});
+    console.log("RESULT=" + JSON.stringify(result));
+  `;
+  const proc = Bun.spawn([process.execPath, "-e", source], {
+    stdout: "pipe",
+    stderr: "pipe",
+    detached: true,
+  });
+  // An independent deadline also catches a removed ceiling or an uncleared timer.
+  const timer = setTimeout(() => killStage(proc, "SIGKILL"), 3_000);
+  try {
+    const [code, out, err] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    expect({ code, err }).toEqual({ code: 0, err: "" });
+    const line = out.split("\n").find((entry) => entry.startsWith("RESULT="));
+    expect(line).toBeDefined();
+    return { result: JSON.parse(line!.slice(7)), out };
+  } finally {
+    clearTimeout(timer);
+    killStage(proc, "SIGKILL");
+  }
+}
+
+it("fails a slow step, reports its last line, and kills its grandchild", async () => {
+  const root = mkdtempSync(join(tmpdir(), "isomux-ci-grandchild-"));
+  roots.push(root);
+  const pidFile = join(root, "pid");
+  descendants.push(pidFile);
+  const { result, out } = await fakeStep(
+    [
+      "sh",
+      "-c",
+      'sleep 60 & echo $! > "$1"; echo earlier; echo LAST_TEST_LINE >&2; wait',
+      "sh",
+      pidFile,
+    ],
+    600,
+  );
+  expect(result.status).toBe("failed");
+  expect(result.exitCode).not.toBe(0);
+  expect(result.reason).toBe(
+    "wall-clock limit 600ms exceeded; last test line: LAST_TEST_LINE",
+  );
+  expect(out).toContain(`✗ bun test failed (${result.reason})`);
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  expect(pid).toBeGreaterThan(0);
+  // Signal delivery can lag the runner's return; observe death within a bound.
+  const deadline = performance.now() + 5_000;
+  while (alive(pid) && performance.now() < deadline) await Bun.sleep(10);
+  // A killed orphan can be a zombie until PID 1 reaps it; it must not be running.
+  expect(alive(pid)).toBe(false);
+}, 15_000);
+
+it("preserves fast success and failure and clears the long ceiling timer", async () => {
+  for (const code of [0, 7]) {
+    const { result } = await fakeStep(["sh", "-c", `exit ${code}`], 60_000);
+    expect(result.exitCode).toBe(code);
+    expect(result.status).toBe(code === 0 ? "passed" : "failed");
+    expect(result.reason).toBeUndefined();
+  }
+}, 15_000);
+
+it("falls back to the child when it does not own its process group", async () => {
+  const child = Bun.spawn(["sleep", "60"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    child.kill("SIGKILL");
+  }, 1_000);
+  try {
+    killStage(child, "SIGKILL");
+    expect(await child.exited).not.toBe(0);
+    expect(expired).toBe(false);
+  } finally {
+    clearTimeout(timer);
+    child.kill("SIGKILL");
+  }
+}, 10_000);
+
+it("returns 124 and reports an empty log even when the child exit notification never arrives", async () => {
+  const { result, out } = await fakeStep(["sleep", "60"], 600, true);
+  expect(result.exitCode).toBe(124);
+  expect(result.status).toBe("failed");
+  expect(result.reason).toBe(
+    "wall-clock limit 600ms exceeded; last test line: (no output)",
+  );
+  // Printed by the stage, not only in the RESULT line this test adds.
+  const printed = out
+    .split("\n")
+    .filter((line) => !line.startsWith("RESULT="))
+    .join("\n");
+  expect(printed).toContain(result.reason);
+}, 15_000);
+
+it("selects real ceilings only for the test stages and applies them by default", async () => {
+  expect(ceilingFor("bun test")).toBe(BUN_TEST_CEILING_MS);
+  // A hung OpenCode server must not hold a merge without a limit.
+  const openCodeCeiling = ceilingFor("opencode live");
+  expect(openCodeCeiling).toBeGreaterThan(0);
+  expect(openCodeCeiling).toBeLessThan(BUN_TEST_CEILING_MS);
+  // A stalled download in the installer must fail the stage, not hold the
+  // whole run to the remote's limit.
+  expect(ceilingFor("install smoke")).toBeGreaterThan(0);
+  // The audit asks the npm registry: no answer must not hold CI open.
+  expect(ceilingFor("audit")).toBeGreaterThan(0);
+  expect(ceilingFor("lint")).toBeUndefined();
+  const root = mkdtempSync(join(tmpdir(), "isomux-ci-default-"));
+  roots.push(root);
+  const pidFile = join(root, "pid");
+  descendants.push(pidFile);
+  // Compress the clock in the isolated runner, keeping the real default argument.
+  const { result } = await fakeStep(
+    ["sh", "-c", 'echo $$ > "$1"; exec sleep 60', "sh", pidFile],
+    undefined,
+    false,
+    true,
+  );
+  expect(result.exitCode).toBe(124);
+  expect(result.status).toBe("failed");
+  expect(result.reason).toBe(
+    `wall-clock limit ${BUN_TEST_CEILING_MS}ms exceeded; last test line: (no output)`,
+  );
+}, 15_000);
+
+it("overlaps independent CI stages and keeps later checks after a failure", async () => {
+  const calls: string[] = [];
+  let active = 0;
+  let concurrent = false;
+  let buildComplete = false;
+  let testsComplete = false;
+  let completed = 0;
+  const results = await runPipeline(
+    async (name) => {
+      if (name === "bun test") expect(buildComplete).toBe(true);
+      else if (name === "opencode live") {
+        // Beside bun test, not after it: after the build settles, while bun
+        // test still runs.
+        expect(buildComplete).toBe(true);
+        expect(testsComplete).toBe(false);
+      } else expect(completed).toBe(0);
+      active += 1;
+      if (active > 1) concurrent = true;
+      calls.push(name);
+      await Bun.sleep(1);
+      active -= 1;
+      completed += 1;
+      if (name === "build:ui") buildComplete = true;
+      if (name === "bun test") testsComplete = true;
+      return {
+        name,
+        log: `${name}.log`,
+        seconds: 0,
+        status: name === "lint" ? "failed" : "passed",
+        exitCode: name === "lint" ? 1 : 0,
+      };
+    },
+    () => "unused.log",
+    true,
+  );
+
+  // The install smoke and the audit start with the independent stages (no
+  // stage had completed when they started); their place among them is not
+  // pinned.
+  expect(
+    calls.filter((name) => name !== "install smoke" && name !== "audit"),
+  ).toEqual([
+    "format:check",
+    "lint",
+    "tsc",
+    "build:ui",
+    "ci:web",
+    "container",
+    "bun test",
+    "opencode live",
+  ]);
+  expect(calls).toContain("install smoke");
+  expect(calls).toContain("audit");
+  expect(concurrent).toBe(true);
+  expect(results.find((result) => result.name === "lint")?.status).toBe(
+    "failed",
+  );
+});
+
+it("skips bun test, not the OpenCode live tier, when the UI build fails", async () => {
+  const calls: string[] = [];
+  const results = await runPipeline(
+    async (name) => {
+      calls.push(name);
+      return {
+        name,
+        log: `${name}.log`,
+        seconds: 0,
+        status: name === "build:ui" ? "failed" : "passed",
+        exitCode: name === "build:ui" ? 1 : 0,
+      };
+    },
+    (name) => `${name}.skipped.log`,
+    false,
+  );
+
+  // The audit needs neither the UI build nor Docker.
+  expect(calls.filter((name) => name !== "audit")).toEqual([
+    "format:check",
+    "lint",
+    "tsc",
+    "build:ui",
+    "ci:web",
+    "opencode live",
+  ]);
+  expect(calls).toContain("audit");
+  expect(results.find((result) => result.name === "bun test")).toEqual({
+    name: "bun test",
+    log: "bun test.skipped.log",
+    seconds: 0,
+    status: "skipped",
+    reason: "build:ui failed",
+  });
+  // The live tier reads no UI build: it reports its own verdict.
+  expect(results.find((result) => result.name === "opencode live")).toEqual({
+    name: "opencode live",
+    log: "opencode live.log",
+    seconds: 0,
+    status: "passed",
+    exitCode: 0,
+  });
+});
+
+it("runs the OpenCode live tier, with its own verdict, when bun test fails", async () => {
+  const calls: string[] = [];
+  const results = await runPipeline(
+    async (name) => {
+      calls.push(name);
+      const failed = name === "bun test" || name === "opencode live";
+      return {
+        name,
+        log: `${name}.log`,
+        seconds: 0,
+        status: failed ? "failed" : "passed",
+        exitCode: failed ? 1 : 0,
+      };
+    },
+    (name) => `${name}.skipped.log`,
+    false,
+  );
+
+  expect(calls).toContain("bun test");
+  expect(calls).toContain("opencode live");
+  // Both reds count: the live tier's failure is not hidden behind bun test's.
+  expect(
+    results
+      .filter((result) => result.status === "failed")
+      .map((result) => result.name)
+      .sort(),
+  ).toEqual(["bun test", "opencode live"]);
+  expect(results.find((result) => result.name === "opencode live")?.log).toBe(
+    "opencode live.log",
+  );
+});
+
+it("waits for a running container stage and reports its failure", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const others = new Set<string>();
+  const pipeline = runPipeline(
+    async (name) => {
+      if (name === "container") await held;
+      else others.add(name);
+      return {
+        name,
+        log: `${name}.log`,
+        seconds: 0,
+        status: name === "container" ? "failed" : "passed",
+        exitCode: name === "container" ? 1 : 0,
+      };
+    },
+    () => "unused.log",
+    true,
+  );
+  let settled = false;
+  void pipeline.then(() => (settled = true));
+  while (others.size < 6) await Bun.sleep(1);
+  await Bun.sleep(5);
+  expect(settled).toBe(false);
+
+  release();
+  const results = await pipeline;
+  expect(results.find((result) => result.name === "container")?.status).toBe(
+    "failed",
+  );
+});
+
+it("skips the container stage, without failing, when Docker is absent", async () => {
+  const calls: string[] = [];
+  const results = await runPipeline(
+    async (name) => {
+      calls.push(name);
+      return { name, log: `${name}.log`, seconds: 0, status: "passed" };
+    },
+    (name) => `${name}.skipped.log`,
+    false,
+  );
+
+  expect(calls).not.toContain("container");
+  expect(calls).toContain("bun test");
+  const container = results.find((result) => result.name === "container");
+  expect(container?.status).toBe("skipped");
+  expect(container?.log).toBe("container.skipped.log");
+  expect(results.filter((result) => result.status === "failed")).toEqual([]);
+});
+
+it("reports a failed install smoke as a failed stage", async () => {
+  const results = await runPipeline(
+    async (name) => {
+      const failed = name === "install smoke";
+      return {
+        name,
+        log: `${name}.log`,
+        seconds: 0,
+        status: failed ? "failed" : "passed",
+        exitCode: failed ? 1 : 0,
+      };
+    },
+    () => "unused.log",
+    true,
+  );
+  expect(
+    results
+      .filter((result) => result.status === "failed")
+      .map((result) => result.name),
+  ).toEqual(["install smoke"]);
+});
+
+it("skips the install smoke, without failing, when Docker is absent", async () => {
+  const calls: string[] = [];
+  const results = await runPipeline(
+    async (name) => {
+      calls.push(name);
+      return { name, log: `${name}.log`, seconds: 0, status: "passed" };
+    },
+    (name) => `${name}.skipped.log`,
+    false,
+  );
+
+  expect(calls).not.toContain("install smoke");
+  expect(calls).toContain("bun test");
+  const smoke = results.find((result) => result.name === "install smoke");
+  expect(smoke?.status).toBe("skipped");
+  expect(smoke?.log).toBe("install smoke.skipped.log");
+  expect(results.filter((result) => result.status === "failed")).toEqual([]);
+});
+
+it("counts Docker as present only when its CLI reaches the daemon", () => {
+  // A docker stand-in whose `docker version` exits with STATUS.
+  const stub = (status: number) => {
+    const dir = mkdtempSync(join(tmpdir(), "isomux-ci-docker-"));
+    roots.push(dir);
+    const docker = join(dir, "docker");
+    writeFileSync(
+      docker,
+      `#!/bin/sh\n[ "$1" = version ] && exit ${status}\nexit 9\n`,
+    );
+    chmodSync(docker, 0o755);
+    return dir;
+  };
+  const empty = mkdtempSync(join(tmpdir(), "isomux-ci-docker-"));
+  roots.push(empty);
+
+  expect(hasDocker(empty)).toBe(false);
+  expect(hasDocker(stub(1))).toBe(false);
+  expect(hasDocker(stub(0))).toBe(true);
+});
+
+// The audit stage (task c33cb42f) reads an advisory list that changes with no
+// commit here, so a stage marked warnOnly in the stage table never fails CI.
+it("warns, and does not fail, when the audit stage exits non-zero", async () => {
+  const { result, out } = await fakeStep(
+    ["sh", "-c", "exit 1"],
+    60_000,
+    false,
+    false,
+    "audit",
+  );
+  expect(result.status).toBe("warned");
+  expect(result.exitCode).toBe(1);
+  expect(result.reason).toBeUndefined();
+  const printed = out.split("\n").filter((line) => !line.startsWith("RESULT="));
+  expect(printed.some((line) => line.includes("audit"))).toBe(true);
+  // ✗ marks a failed stage in the run's output.
+  expect(printed.filter((line) => line.startsWith("✗"))).toEqual([]);
+
+  const passed = await fakeStep(
+    ["sh", "-c", "exit 0"],
+    60_000,
+    false,
+    false,
+    "audit",
+  );
+  expect(passed.result.status).toBe("passed");
+}, 15_000);
+
+it("warns when the audit stage outlives its default ceiling", async () => {
+  const root = mkdtempSync(join(tmpdir(), "isomux-ci-audit-"));
+  roots.push(root);
+  const pidFile = join(root, "pid");
+  descendants.push(pidFile);
+  // Compress the clock in the isolated runner, keeping the real default
+  // ceiling and the real default warnOnly argument.
+  const { result, out } = await fakeStep(
+    ["sh", "-c", 'echo $$ > "$1"; exec sleep 60', "sh", pidFile],
+    undefined,
+    false,
+    true,
+    "audit",
+  );
+  expect(result.exitCode).toBe(124);
+  expect(result.status).toBe("warned");
+  expect(result.reason).toBe(
+    `wall-clock limit ${ceilingFor("audit")}ms exceeded; last test line: (no output)`,
+  );
+  const printed = out.split("\n").filter((line) => !line.startsWith("RESULT="));
+  expect(printed.some((line) => line.includes(result.reason))).toBe(true);
+  expect(printed.filter((line) => line.startsWith("✗"))).toEqual([]);
+}, 15_000);
+
+it("runs the audit without Docker and returns its warning", async () => {
+  const calls: string[] = [];
+  const results = await runPipeline(
+    async (name) => {
+      calls.push(name);
+      const warned = name === "audit";
+      return {
+        name,
+        log: `${name}.log`,
+        seconds: 0,
+        status: warned ? "warned" : "passed",
+        exitCode: warned ? 1 : 0,
+      };
+    },
+    (name) => `${name}.skipped.log`,
+    false,
+  );
+  expect(calls.filter((name) => name === "audit")).toHaveLength(1);
+  expect(results.find((result) => result.name === "audit")).toEqual({
+    name: "audit",
+    log: "audit.log",
+    seconds: 0,
+    status: "warned",
+    exitCode: 1,
+  });
+  // A warned audit gates nothing: the dependent stages still ran.
+  expect(calls).toContain("bun test");
+  expect(calls).toContain("opencode live");
+});
+
+it("fails CI only on failed stages and shows the failed and warned logs", () => {
+  type Results = Parameters<typeof ciVerdict>[0];
+  const result = (
+    name: Results[number]["name"],
+    status: Results[number]["status"],
+  ): Results[number] => ({ name, log: `${name}.log`, seconds: 0, status });
+  const results: Results = [
+    result("format:check", "passed"),
+    result("audit", "warned"),
+    result("lint", "failed"),
+    result("container", "skipped"),
+    result("tsc", "failed"),
+  ];
+  const names = (list: Results) => list.map((entry) => entry.name);
+
+  const verdict = ciVerdict(results);
+  expect(names(verdict.failed)).toEqual(["lint", "tsc"]);
+  expect(names(verdict.shown)).toEqual(["audit", "lint", "tsc"]);
+
+  // A run whose only problem is a warning passes.
+  const warnedOnly = ciVerdict([
+    result("format:check", "passed"),
+    result("audit", "warned"),
+    result("container", "skipped"),
+  ]);
+  expect(warnedOnly.failed).toHaveLength(0);
+  expect(names(warnedOnly.shown)).toEqual(["audit"]);
+});
+
+// Task d381f3e2: run.sh exits 75 for an infra failure (network, vm) and
+// prints its cause line. The install smoke stage then runs once more, with
+// its own ceiling; a product failure (any other exit) and a wall-clock kill
+// are never retried. The stage log keeps both tries.
+describe("install smoke retry", () => {
+  // A stage command whose try N prints "try N output", sleeps SLEEPS[N-1]
+  // seconds, prints the cause line when CAUSES[N-1] is not "-", and exits
+  // with CODES[N-1]. The count of tries is in the counter file.
+  function tries(codes: number[], causes: string[], sleeps: number[] = []) {
+    const root = mkdtempSync(join(tmpdir(), "isomux-ci-retry-"));
+    roots.push(root);
+    const counter = join(root, "tries");
+    const script = `
+      n=$(( $(cat "$1" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$1"
+      shift; codes=($1); causes=($2); sleeps=($3)
+      echo "try $n output"
+      [[ -z \${sleeps[n-1]:-} ]] || sleep "\${sleeps[n-1]}"
+      [[ \${causes[n-1]:--} == - ]] || echo "[smoke:installer-gate] cause: \${causes[n-1]}"
+      exit "\${codes[n-1]}"`;
+    return {
+      command: [
+        "bash",
+        "-c",
+        script,
+        "bash",
+        counter,
+        codes.join(" "),
+        causes.join(" "),
+        sleeps.join(" "),
+      ],
+      count: () => Number(readFileSync(counter, "utf8").trim()),
+    };
+  }
+  const stageLog = (result: { log: string }) =>
+    readFileSync(result.log, "utf8");
+
+  it("passes on a second try after an infra failure and names the first cause", async () => {
+    const t = tries([75, 0], ["network(stub-sign-1)", "-"]);
+    const { result, out } = await fakeStep(
+      t.command,
+      60_000,
+      false,
+      false,
+      "install smoke",
+    );
+    expect(t.count()).toBe(2);
+    expect(result.status).toBe("passed");
+    expect(result.exitCode).toBe(0);
+    expect(result.reason).toContain("network(stub-sign-1)");
+    // CI's own output says that the stage runs again, and why.
+    expect(out).toContain("network(stub-sign-1)");
+    const log = stageLog(result);
+    expect(log.indexOf("try 1 output")).toBeGreaterThanOrEqual(0);
+    expect(log.indexOf("try 2 output")).toBeGreaterThan(
+      log.indexOf("try 1 output"),
+    );
+  }, 15_000);
+
+  it("fails after two infra failures and names both causes", async () => {
+    const t = tries([75, 75], ["network(stub-sign-1)", "vm(stub-sign-2)"]);
+    const { result } = await fakeStep(
+      t.command,
+      60_000,
+      false,
+      false,
+      "install smoke",
+    );
+    expect(t.count()).toBe(2);
+    expect(result.status).toBe("failed");
+    expect(result.exitCode).toBe(75);
+    expect(result.reason).toContain("network(stub-sign-1)");
+    expect(result.reason).toContain("vm(stub-sign-2)");
+    expect(stageLog(result)).toContain("try 2 output");
+  }, 15_000);
+
+  it("retries an exit 75 that printed no cause line, and says so", async () => {
+    const t = tries([75, 0], ["-", "-"]);
+    const { result } = await fakeStep(
+      t.command,
+      60_000,
+      false,
+      false,
+      "install smoke",
+    );
+    expect(t.count()).toBe(2);
+    expect(result.status).toBe("passed");
+    expect(typeof result.reason).toBe("string");
+    expect(result.reason.length).toBeGreaterThan(0);
+    expect(result.reason).not.toContain("undefined");
+  }, 15_000);
+
+  it("never retries a product failure", async () => {
+    const t = tries([1, 0], ["product(stub-sign-1)", "-"]);
+    const { result } = await fakeStep(
+      t.command,
+      60_000,
+      false,
+      false,
+      "install smoke",
+    );
+    expect(t.count()).toBe(1);
+    expect(result.status).toBe("failed");
+    expect(result.exitCode).toBe(1);
+  }, 15_000);
+
+  it("never retries a wall-clock kill, and records it as the cause timeout", async () => {
+    const t = tries([75, 0], ["network(stub-sign-1)", "-"], [30]);
+    const { result } = await fakeStep(
+      t.command,
+      600,
+      false,
+      false,
+      "install smoke",
+    );
+    expect(t.count()).toBe(1);
+    expect(result.status).toBe("failed");
+    expect(result.exitCode).toBe(124);
+    expect(result.reason).toMatch(/cause: timeout\b/);
+  }, 15_000);
+
+  it("gives the second try its own ceiling", async () => {
+    // Each try takes 0.9 s against a 1.5 s ceiling; both together exceed it.
+    const t = tries([75, 0], ["network(stub-sign-1)", "-"], [0.9, 0.9]);
+    const { result } = await fakeStep(
+      t.command,
+      1_500,
+      false,
+      false,
+      "install smoke",
+    );
+    expect(t.count()).toBe(2);
+    expect(result.seconds).toBeGreaterThan(1.5);
+    expect(result.status).toBe("passed");
+  }, 15_000);
+
+  it("retries only the stage that asks for it", async () => {
+    const t = tries([75, 0], ["network(stub-sign-1)", "-"]);
+    const { result } = await fakeStep(t.command, 60_000, false, false, "lint");
+    expect(t.count()).toBe(1);
+    expect(result.status).toBe("failed");
+    expect(result.exitCode).toBe(75);
+  }, 15_000);
+});

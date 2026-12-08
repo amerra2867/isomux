@@ -1,0 +1,567 @@
+import { useEffect, useCallback, useState, type ReactNode } from "react";
+import { useAppState, useDispatch } from "../store.tsx";
+import { useI18n } from "../i18n.tsx";
+import { formatDateTime } from "../../shared/i18n/time.ts";
+import {
+  DEFAULT_LANGUAGE,
+  type SupportedLanguageCode,
+} from "../../shared/languages.ts";
+import { CopyButton } from "./CopyButton.tsx";
+import { UpdateOutcomeNotes } from "./UpdateOverlay.tsx";
+import { apiFetch } from "../api.ts";
+import type { UpdateStatusWire } from "../../shared/types.ts";
+import {
+  buildCommitNotice,
+  type CommitNotice,
+} from "../../shared/update-notice.ts";
+
+const REPO = "nmamano/isomux";
+
+// Where an image deployment's owner learns to deploy a release
+// (UpdateApply "image"; the server picks the platform).
+const IMAGE_GUIDES = {
+  kubernetes: "https://isomux.com/docs/hosting-kubernetes#update-the-office",
+  render: "https://isomux.com/docs/hosting-render#update-the-office",
+  container:
+    "https://github.com/nmamano/isomux/blob/main/deploy/container/reference.md#updates",
+  homebrew: "https://isomux.com/docs/hosting-local#update-with-homebrew",
+} as const;
+
+// Not a component, so the language arrives as an argument (ruling 18). The
+// clipboard builders above pass DEFAULT_LANGUAGE on purpose: their whole text
+// is agent-facing and stays English.
+function formatDate(language: SupportedLanguageCode, iso: string): string {
+  if (!iso) return "";
+  return formatDateTime(language, new Date(iso).getTime(), "fullDate");
+}
+
+type CommitStatus = Extract<UpdateStatusWire, { mode: "commit" }>;
+type ReleaseStatus = Extract<UpdateStatusWire, { mode: "release" }>;
+
+// The plain-text builders below compose what the copy button puts on the
+// clipboard, which the pane's own tip says to hand to an agent. Agents keep
+// seeing English (internal-docs/i18n-loop.md, north star), so this text is
+// not a UI string and stays out of the catalog on purpose; the visible pane
+// around it is translated.
+function buildCommitPlainText(notice: CommitNotice): string {
+  return [
+    notice.title,
+    "",
+    notice.notice,
+    "",
+    "To update:",
+    "",
+    "1. Pull the latest changes",
+    "2. Run `bun install`",
+    `3. Restart Isomux for the update to take effect. Dev: \`bun run dev\`. User service: \`systemctl --user restart isomux\`. System service: \`sudo systemctl restart isomux\`.`,
+    "4. Refresh the browser after the server restarts.",
+  ].join("\n");
+}
+
+// An untagged image reports its full commit as the version; the pane shows
+// the short commit, as the source-checkout notice does.
+const imageCommit = (s: ReleaseStatus): string | null =>
+  s.apply.kind === "image" &&
+  s.current.version !== null &&
+  /^[a-f0-9]{40}$/.test(s.current.version)
+    ? s.current.version.slice(0, 7)
+    : null;
+
+// The two lines the release text and the up-to-date text share, so the two
+// cannot drift apart. Commit mode names an untagged box by its short commit,
+// as an untagged image does.
+function runningLine(s: UpdateStatusWire): string {
+  const running =
+    s.mode === "commit"
+      ? (s.current.release ?? `commit ${s.current.sha.slice(0, 7)}`)
+      : (s.current.release ??
+        (imageCommit(s) ? `commit ${imageCommit(s)}` : s.current.version) ??
+        "an unknown version");
+  return `- You are on ${running}`;
+}
+
+function latestLine(latest: {
+  tag: string;
+  publishedAt?: string | null;
+  url: string | null;
+}): string {
+  return `- Latest release: ${latest.tag}${latest.publishedAt ? ` (${formatDate(DEFAULT_LANGUAGE, latest.publishedAt)})` : ""}${latest.url ? `: ${latest.url}` : ""}`;
+}
+
+function buildReleasePlainText(s: ReleaseStatus): string {
+  const lines = ["New Release Available", "", runningLine(s)];
+  if (s.latest) {
+    lines.push(latestLine(s.latest));
+    if (s.apply.kind === "image") {
+      lines.push(
+        "",
+        `To update: ${
+          s.apply.guide === "homebrew"
+            ? "run `brew upgrade isomux`, then `brew services restart isomux`."
+            : s.apply.guide === "render"
+              ? "use the web service's manual deployment control in Render."
+              : `deploy the ${s.latest.tag} release image.`
+        } Guide: ${IMAGE_GUIDES[s.apply.guide]}`,
+      );
+    } else {
+      lines.push(
+        "",
+        `To update: use the update button in the office (owner-only), or as root on the server: isomux-update ${s.latest.tag}`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+// The up-to-date state: what runs, and the last update's notes when the pane
+// shows them.
+function buildUpToDatePlainText(
+  s: UpdateStatusWire | null,
+  outcome: { at: string; messages: string[] } | undefined,
+): string {
+  const lines = ["Up to date"];
+  if (s) {
+    lines.push("", runningLine(s));
+    if (s.latest) lines.push(latestLine(s.latest));
+  }
+  if (outcome) {
+    lines.push(
+      "",
+      `Last update, ${formatDate(DEFAULT_LANGUAGE, outcome.at)}:`,
+      ...outcome.messages.map((m) => `- ${m}`),
+    );
+  }
+  return lines.join("\n");
+}
+
+const code: React.CSSProperties = {
+  fontFamily: "'JetBrains Mono', monospace",
+  fontSize: 12,
+  color: "var(--text-primary)",
+};
+
+const textStyle: React.CSSProperties = {
+  fontSize: 13,
+  color: "var(--text-dim)",
+  lineHeight: 1.6,
+};
+
+const buttonStyle: React.CSSProperties = {
+  padding: "7px 16px",
+  borderRadius: 8,
+  border: "none",
+  background: "var(--accent-text)",
+  color: "var(--bg-base)",
+  fontSize: 12,
+  fontWeight: 600,
+  cursor: "pointer",
+};
+
+const quietButtonStyle: React.CSSProperties = {
+  ...buttonStyle,
+  background: "var(--bg-code)",
+  color: "var(--text-primary)",
+  border: "1px solid var(--border-light)",
+};
+
+// The <code> wrap of the catalog's rich entries (ruling 16).
+const inCode = (chunk: ReactNode) => <code style={code}>{chunk}</code>;
+
+// Commit-mode body: the source-checkout notice (running version, latest
+// release, main drift - copy composed in shared/update-notice.ts) with manual
+// update instructions.
+function CommitBody({
+  status,
+  notice,
+}: {
+  status: CommitStatus;
+  notice: CommitNotice;
+}) {
+  const { t, rich } = useI18n();
+  return (
+    <>
+      <p style={{ ...textStyle, margin: "16px 0 0" }}>
+        {notice.notice}{" "}
+        {status.latest?.url ? (
+          <a
+            href={status.latest.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: "var(--accent-text)", textDecoration: "none" }}
+          >
+            {t("settings.update.releaseNotesParen")}
+          </a>
+        ) : (
+          <a
+            href={`https://github.com/${REPO}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: "var(--accent-text)", textDecoration: "none" }}
+          >
+            {t("settings.update.githubParen")}
+          </a>
+        )}
+      </p>
+
+      <p
+        style={{
+          ...textStyle,
+          margin: "16px 0 6px",
+          fontWeight: 600,
+          color: "var(--text-primary)",
+        }}
+      >
+        {t("settings.update.toUpdate")}
+      </p>
+      <ol style={{ ...textStyle, margin: 0, paddingLeft: 20 }}>
+        <li>{t("settings.update.stepPull")}</li>
+        <li style={{ marginTop: 4 }}>
+          {rich("settings.update.stepInstall", { code: inCode })}
+        </li>
+        <li style={{ marginTop: 4 }}>
+          {rich("settings.update.stepRestart", { code: inCode })}
+        </li>
+        <li style={{ marginTop: 4 }}>{t("settings.update.stepRefresh")}</li>
+      </ol>
+
+      <p
+        style={{
+          fontSize: 12,
+          color: "var(--text-muted)",
+          marginTop: 14,
+          lineHeight: 1.5,
+          fontStyle: "italic",
+        }}
+      >
+        {t("settings.update.tip")}
+      </p>
+    </>
+  );
+}
+
+// Release-mode body: what's running vs. the latest release, and (for owners)
+// the update trigger with its confirm step. `phase` walks
+// info -> confirm -> starting -> started, with `error` rendered inline. Once
+// the launch is accepted, the update screen (UpdateOverlay) takes over.
+function ReleaseBody({
+  status,
+  onClose,
+}: {
+  status: ReleaseStatus;
+  onClose: () => void;
+}) {
+  const { sessionContext } = useAppState();
+  const dispatch = useDispatch();
+  const { t, tn, rich, language } = useI18n();
+  // Image deployments have no host updater: no busy count, no trigger.
+  const image = status.apply.kind === "image" ? status.apply : null;
+  const isOwner = sessionContext?.role === "owner";
+  const canTrigger = isOwner && !image;
+  const [phase, setPhase] = useState<
+    "info" | "confirm" | "starting" | "started"
+  >("info");
+  const [error, setError] = useState<string | null>(null);
+  // Office-wide mid-turn count, computed by the server: the local agent store
+  // is projected to this viewer's visible rooms and would undercount for a
+  // room-restricted owner, while the restart interrupts everyone. Null while
+  // loading or after a failed fetch - the copy then says the count is
+  // unavailable rather than silently substituting the projected local count.
+  const [busy, setBusy] = useState<number | null>(null);
+  const [busyUnavailable, setBusyUnavailable] = useState(false);
+
+  const loadBusy = useCallback(() => {
+    if (!canTrigger) return;
+    apiFetch<{ busyAgents: number }>("GET", "/api/office/update")
+      .then((r) => {
+        setBusy(r.busyAgents);
+        setBusyUnavailable(false);
+      })
+      .catch(() => {
+        setBusy(null);
+        setBusyUnavailable(true);
+      });
+  }, [canTrigger]);
+  useEffect(() => loadBusy(), [loadBusy]);
+
+  const commit = imageCommit(status);
+  const running =
+    status.current.release ??
+    (commit ? t("updateNotice.running", { sha: commit }) : null) ??
+    status.current.version;
+  const latest = status.latest;
+
+  const trigger = useCallback(async () => {
+    if (!latest || !canTrigger) return;
+    setPhase("starting");
+    setError(null);
+    dispatch({ type: "update_launching" });
+    try {
+      await apiFetch("POST", "/api/office/update", { tag: latest.tag });
+      dispatch({ type: "update_clicked" });
+      setPhase("started");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setPhase("confirm");
+    }
+  }, [latest, canTrigger, dispatch]);
+
+  return (
+    <>
+      <ul style={{ ...textStyle, margin: "16px 0 0", paddingLeft: 20 }}>
+        <li>
+          {rich("settings.update.runningOn", {
+            version: running ?? t("settings.update.unknownVersion"),
+            code: inCode,
+          })}
+        </li>
+        {latest && (
+          <li style={{ marginTop: 4 }}>
+            {rich("settings.update.latestRelease", {
+              tag: latest.tag,
+              published: latest.publishedAt
+                ? ` (${formatDate(language, latest.publishedAt)})`
+                : "",
+              code: inCode,
+            })}
+            {latest.url && (
+              <>
+                {" - "}
+                <a
+                  href={latest.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{
+                    color: "var(--accent-text)",
+                    textDecoration: "none",
+                  }}
+                >
+                  {t("settings.update.releaseNotes")}
+                </a>
+              </>
+            )}
+          </li>
+        )}
+      </ul>
+
+      {isOwner && status.outcome && (
+        <UpdateOutcomeNotes
+          title={t("settings.update.lastUpdate", {
+            date: formatDate(language, status.outcome.at),
+          })}
+          messages={status.outcome.messages}
+        />
+      )}
+
+      {image && latest && (
+        <p style={{ ...textStyle, margin: "16px 0 0" }}>
+          {image.guide === "homebrew"
+            ? rich("settings.update.imageHomebrew", { code: inCode })
+            : image.guide === "render"
+              ? t("settings.update.imageRender")
+              : t("settings.update.imageRelease", { tag: latest.tag })}{" "}
+          <a
+            href={IMAGE_GUIDES[image.guide]}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: "var(--accent-text)", textDecoration: "none" }}
+          >
+            {t("settings.update.updateGuide")}
+          </a>
+        </p>
+      )}
+
+      {(phase === "confirm" || phase === "starting") && (
+        <p style={{ ...textStyle, margin: "16px 0 0" }}>
+          {t("settings.update.restartWarning")}
+          {busy !== null &&
+            " " +
+              (busy === 0
+                ? t("settings.update.busyNone")
+                : tn("settings.update.busy", busy))}
+          {busy === null &&
+            busyUnavailable &&
+            " " + t("settings.update.busyUnavailable")}
+        </p>
+      )}
+
+      {error && (
+        <p
+          style={{
+            ...textStyle,
+            margin: "12px 0 0",
+            color: "var(--red-text)",
+          }}
+        >
+          {error}
+        </p>
+      )}
+
+      {!isOwner && !image && (
+        <p
+          style={{
+            fontSize: 12,
+            color: "var(--text-muted)",
+            marginTop: 14,
+            lineHeight: 1.5,
+            fontStyle: "italic",
+          }}
+        >
+          {t("settings.update.ownerOnly")}
+        </p>
+      )}
+
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "flex-end",
+          gap: 8,
+          marginTop: 20,
+        }}
+      >
+        {canTrigger && latest && phase === "info" && (
+          <button
+            onClick={() => {
+              setPhase("confirm");
+              loadBusy();
+            }}
+            style={buttonStyle}
+          >
+            {t("settings.update.updateNow")}
+          </button>
+        )}
+        {canTrigger &&
+          latest &&
+          (phase === "confirm" || phase === "starting") && (
+            <button
+              onClick={() => void trigger()}
+              disabled={phase === "starting"}
+              style={{
+                ...buttonStyle,
+              }}
+            >
+              {phase === "starting"
+                ? t("settings.update.updating")
+                : busy !== null
+                  ? t("settings.update.updateNowBusy", { count: busy })
+                  : t("settings.update.updateNow")}
+            </button>
+          )}
+        <button
+          onClick={phase === "confirm" ? () => setPhase("info") : onClose}
+          style={
+            phase === "info" && !canTrigger ? buttonStyle : quietButtonStyle
+          }
+        >
+          {phase === "confirm" || phase === "starting"
+            ? t("common.cancel")
+            : phase === "started"
+              ? t("common.close")
+              : t("settings.update.gotIt")}
+        </button>
+      </div>
+    </>
+  );
+}
+
+// The Updates pane. `onClose` leaves the settings page entirely: it is what
+// the old dialog's Close and "Got it" buttons did, and there is nothing
+// smaller to dismiss now that this is a pane rather than an overlay.
+export function UpdatePane({ onClose }: { onClose: () => void }) {
+  const { updateInfo, sessionContext } = useAppState();
+  const i18n = useI18n();
+  const { t, language } = i18n;
+
+  // Only a newer release gets the release body: an office on Latest, or past
+  // it, takes the up-to-date branch below and is never offered a downgrade.
+  const release =
+    updateInfo?.mode === "release" && updateInfo.updateAvailable
+      ? updateInfo
+      : null;
+  // The installer's notes describe the release that runs, so they stay
+  // visible once the office is up to date.
+  const quietOutcome =
+    updateInfo?.mode === "release" &&
+    !release &&
+    sessionContext?.role === "owner"
+      ? updateInfo.outcome
+      : undefined;
+  const commit = updateInfo?.mode === "commit" ? updateInfo : null;
+  // Null while quiet - the pill is hidden then, so this pane normally opens
+  // with something to say; the guard below covers the status going quiet
+  // while the pane is up.
+  const notice = commit ? buildCommitNotice(i18n, commit) : null;
+
+  const getText = useCallback(
+    () =>
+      release
+        ? buildReleasePlainText(release)
+        : notice
+          ? buildCommitPlainText(notice)
+          : buildUpToDatePlainText(updateInfo, quietOutcome),
+    [release, notice, updateInfo, quietOutcome],
+  );
+
+  return (
+    <div style={{ marginTop: 24 }}>
+      <div>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <h3
+            style={{
+              fontSize: 17,
+              fontWeight: 700,
+              margin: 0,
+              color: "var(--text-primary)",
+            }}
+          >
+            {release
+              ? t("settings.update.newRelease")
+              : (notice?.title ?? t("settings.update.upToDateTitle"))}
+          </h3>
+          <CopyButton getText={getText} size={28} />
+        </div>
+
+        {release ? (
+          <ReleaseBody status={release} onClose={onClose} />
+        ) : commit && notice ? (
+          <>
+            <CommitBody status={commit} notice={notice} />
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                marginTop: 20,
+              }}
+            >
+              <button onClick={onClose} style={buttonStyle}>
+                {t("settings.update.gotIt")}
+              </button>
+            </div>
+          </>
+        ) : (
+          // Nothing to report: no release behind, no new commits. Reachable
+          // now that the sidebar has a permanent Updates row, where the old
+          // dialog could only be opened from the pill.
+          <>
+            <p style={{ ...textStyle, margin: "16px 0 0" }}>
+              {t("settings.update.upToDate")}
+            </p>
+            {quietOutcome && (
+              <UpdateOutcomeNotes
+                title={t("settings.update.lastUpdate", {
+                  date: formatDate(language, quietOutcome.at),
+                })}
+                messages={quietOutcome.messages}
+              />
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

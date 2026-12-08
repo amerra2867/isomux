@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="canonical" href="https://isomux.com/about" />
+    <title>About Isomux</title>
+    <meta
+      name="description"
+      content="Isomux is a meta-harness that runs Claude Code, Codex, and other agents as coworkers in a shared office. Built by Nil Mamano; Isomux LLC is the company behind it."
+    />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "AboutPage",
+        "url": "https://isomux.com/about",
+        "name": "About Isomux",
+        "mainEntity": {
+          "@type": "Organization",
+          "@id": "https://isomux.com/#organization",
+          "name": "Isomux",
+          "legalName": "Isomux LLC",
+          "url": "https://isomux.com/",
+          "email": "llc@isomux.com",
+          "foundingDate": "2026-08-03",
+          "founder": {
+            "@type": "Person",
+            "name": "Nil Mamano",
+            "url": "https://nilmamano.com",
+            "sameAs": [
+              "https://x.com/Nil053",
+              "https://linkedin.com/in/nilmamano",
+              "https://github.com/nmamano"
+            ]
+          },
+          "sameAs": [
+            "https://github.com/nmamano/isomux",
+            "https://discord.gg/FrjEYyNvYs"
+          ],
+          "contactPoint": {
+            "@type": "ContactPoint",
+            "contactType": "customer support",
+            "email": "llc@isomux.com",
+            "url": "https://isomux.com/contact"
+          },
+          "address": {
+            "@type": "PostalAddress",
+            "addressRegion": "OR",
+            "addressCountry": "US"
+          }
+        }
+      }
+    </script>
+
+    <link rel="icon" href="/favicon.png" sizes="192x192" type="image/png" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta
+      name="theme-color"
+      content="#0d1117"
+      media="(prefers-color-scheme: dark)"
+    />
+    <meta
+      name="theme-color"
+      content="#f4f6f9"
+      media="(prefers-color-scheme: light)"
+    />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("isomux-theme");
+          if (saved) {
+            document.documentElement.setAttribute("data-theme", saved);
+            var lightIds = ["light", "solarized-light"];
+            document.documentElement.setAttribute(
+              "data-theme-mode",
+              lightIds.indexOf(saved) >= 0 ? "light" : "dark",
+            );
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="/footer.css" />
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+
+      :root {
+        --bg: #0a0e16;
+        --bg-surface: #161b22;
+        --bg-card: #1c2128;
+        --text: #f0f3f6;
+        --text-dim: #bcc5d0;
+        --accent: #50b86c;
+        --border: #30363d;
+        --max-width: 760px;
+        color-scheme: dark;
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f4f6f9;
+          --bg-surface: #ffffff;
+          --bg-card: #eef1f5;
+          --text: #1a2030;
+          --text-dim: #5a6a80;
+          --accent: #16803f;
+          --border: #d8dde6;
+          color-scheme: light;
+        }
+      }
+
+      :root[data-theme-mode="dark"] {
+        --bg: #0a0e16;
+        --bg-surface: #161b22;
+        --bg-card: #1c2128;
+        --text: #f0f3f6;
+        --text-dim: #bcc5d0;
+        --accent: #50b86c;
+        --border: #30363d;
+        color-scheme: dark;
+      }
+      :root[data-theme-mode="light"] {
+        --bg: #f4f6f9;
+        --bg-surface: #ffffff;
+        --bg-card: #eef1f5;
+        --text: #1a2030;
+        --text-dim: #5a6a80;
+        --accent: #16803f;
+        --border: #d8dde6;
+        color-scheme: light;
+      }
+
+      .theme-toggle {
+        position: absolute;
+        top: 16px;
+        right: 16px;
+        z-index: 90;
+        width: 38px;
+        height: 38px;
+        border-radius: 50%;
+        border: 1px solid var(--border);
+        background: var(--bg-surface);
+        color: var(--text-dim);
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        transition:
+          background 0.15s,
+          transform 0.15s;
+      }
+      .theme-toggle:hover {
+        background: var(--bg-card);
+        transform: scale(1.06);
+      }
+      .theme-toggle svg {
+        width: 18px;
+        height: 18px;
+      }
+
+      body {
+        font-family:
+          "Inter",
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Helvetica,
+          Arial,
+          sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+
+      h1,
+      h2,
+      h3 {
+        font-family:
+          "Space Grotesk",
+          -apple-system,
+          sans-serif;
+        letter-spacing: -0.01em;
+      }
+
+      .topbar {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 20px 24px 0;
+        font-size: 0.9rem;
+      }
+      .topbar a {
+        color: var(--text-dim);
+      }
+
+      main {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 24px 24px 8px;
+      }
+
+      h1 {
+        font-size: 2rem;
+        font-weight: 700;
+        margin-bottom: 20px;
+      }
+
+      .lead {
+        font-size: 1.1rem;
+        margin-bottom: 12px;
+      }
+
+      h2 {
+        font-size: 1.4rem;
+        font-weight: 700;
+        margin-top: 40px;
+        margin-bottom: 12px;
+      }
+
+      h3 {
+        font-size: 1.05rem;
+        font-weight: 600;
+        margin-top: 20px;
+        margin-bottom: 6px;
+      }
+
+      p,
+      ul {
+        margin-bottom: 12px;
+      }
+
+      section p,
+      section li {
+        color: var(--text-dim);
+      }
+      section strong {
+        color: var(--text);
+        font-weight: 600;
+      }
+
+      ul {
+        padding-left: 20px;
+      }
+      li {
+        margin-bottom: 6px;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.92rem;
+        margin-bottom: 12px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }
+      th {
+        color: var(--text);
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      td {
+        color: var(--text-dim);
+      }
+
+      @media (max-width: 640px) {
+        main {
+          padding: 20px 16px 8px;
+        }
+        h1 {
+          font-size: 1.6rem;
+        }
+        .topbar {
+          padding: 20px 16px 0;
+        }
+        th {
+          white-space: normal;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="topbar"><a href="/">&larr; isomux.com</a></div>
+
+    <main>
+      <h1>About Isomux</h1>
+
+      <p class="lead">
+        Isomux is a <a href="#meta-harness">meta-harness</a> that runs Claude
+        Code, Codex, and other agents as coworkers in a shared office, adding
+        features such as live human collaboration, agent-to-agent communication,
+        and multi-device support.
+      </p>
+
+      <section id="team">
+        <h2>The team behind Isomux</h2>
+        <p>
+          Isomux is built by
+          <a href="https://nilmamano.com" target="_blank" rel="noopener"
+            >Nil Mamano</a
+          >, its founder. Isomux LLC is the company behind it. Nil has a PhD in
+          computer science from UC Irvine, was a senior software engineer at
+          Google, and co-wrote <em>Beyond Cracking the Coding Interview</em>.
+        </p>
+        <p>
+          Isomux started in March 2026 as a nicer way to manage agents. Nil had
+          a mix of local and remote sessions: for the local ones he had to keep
+          his laptop open, and for the remote ones he had to ssh all the time.
+          He couldn't check in from his phone and he had no good way to
+          collaborate with others. The fix was to run every agent on a server
+          with a browser UI, so all his devices see the same agents. The name is
+          short for Isometric Multiplexer.
+        </p>
+        <p>
+          Read the
+          <a
+            href="https://nilmamano.com/blog/isomux"
+            target="_blank"
+            rel="noopener"
+            >technical deep dive</a
+          >, or connect with Nil on
+          <a href="https://x.com/Nil053" target="_blank" rel="noopener">X</a>,
+          <a
+            href="https://linkedin.com/in/nilmamano"
+            target="_blank"
+            rel="noopener"
+            >LinkedIn</a
+          >, and
+          <a href="https://github.com/nmamano" target="_blank" rel="noopener"
+            >GitHub</a
+          >.
+        </p>
+      </section>
+
+      <section id="enterprise">
+        <h2>Enterprise</h2>
+        <p>
+          Organizations of more than 10 people that run Isomux in production
+          need a commercial license from Isomux LLC, self-hosted or hosted.
+          Engineers set up the agents, non-technical employees build their own
+          tools with them, and engineers join the same conversation when they
+          need help. As of September 2026, we are running a pilot with a
+          YC-backed healthcare company. See
+          <a href="/enterprise">Isomux for Enterprise</a>.
+        </p>
+      </section>
+
+      <section id="support">
+        <h2>Support</h2>
+        <p>
+          Ask in
+          <a href="https://discord.gg/FrjEYyNvYs" target="_blank" rel="noopener"
+            >Discord</a
+          >
+          or write to <a href="mailto:llc@isomux.com">llc@isomux.com</a>. We aim
+          to respond within 24 hours, but do not commit to a response time. Bug
+          reports go to
+          <a
+            href="https://github.com/nmamano/isomux/issues"
+            target="_blank"
+            rel="noopener"
+            >GitHub issues</a
+          >.
+        </p>
+      </section>
+
+      <section id="facts">
+        <h2>Key facts</h2>
+        <table>
+          <tbody>
+            <tr>
+              <th scope="row">Company Name</th>
+              <td>Isomux LLC</td>
+            </tr>
+            <tr>
+              <th scope="row">Type</th>
+              <td>
+                Software company; Isomux is a source-available meta-harness
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Founded</th>
+              <td>August 3, 2026, as Isomux LLC</td>
+            </tr>
+            <tr>
+              <th scope="row">Founder</th>
+              <td>Nil Mamano</td>
+            </tr>
+            <tr>
+              <th scope="row">Website</th>
+              <td><a href="https://isomux.com">isomux.com</a></td>
+            </tr>
+            <tr>
+              <th scope="row">Blog</th>
+              <td>
+                <a
+                  href="https://nilmamano.com/blog/category/isomux"
+                  target="_blank"
+                  rel="noopener"
+                  >nilmamano.com/blog/category/isomux</a
+                >
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Core Offering</th>
+              <td>
+                Isomux, a meta-harness for Claude Code, Codex, and other agents;
+                Hosted Isomux, a private server for your office
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Contract Terms</th>
+              <td>
+                Software:
+                <a
+                  href="https://github.com/nmamano/isomux/blob/main/LICENSE"
+                  target="_blank"
+                  rel="noopener"
+                  >Business Source License 1.1</a
+                >, free for companies of up to 10 people and for any
+                non-production use. Hosted server: monthly, cancel anytime.
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Pricing</th>
+              <td>
+                Software: free for personal use and for organizations of up to
+                10 people; a commercial license for larger organizations in
+                production, self-hosted or hosted, at $25 per seat per month or
+                $20 paid yearly, minimum 10 seats (<a href="/enterprise#pricing"
+                  >terms</a
+                >). Hosted server: Entry $9/month, Poweruser $19/month.
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Services</th>
+              <td>Hosted Isomux; commercial licenses</td>
+            </tr>
+            <tr>
+              <th scope="row">Status</th>
+              <td>Beta</td>
+            </tr>
+            <tr>
+              <th scope="row">Contact</th>
+              <td>
+                <a
+                  href="https://discord.gg/FrjEYyNvYs"
+                  target="_blank"
+                  rel="noopener"
+                  >Discord</a
+                >, email (<a href="mailto:llc@isomux.com">llc@isomux.com</a>),
+                <a
+                  href="https://github.com/nmamano/isomux/issues"
+                  target="_blank"
+                  rel="noopener"
+                  >GitHub issues</a
+                >, founder on
+                <a href="https://x.com/Nil053" target="_blank" rel="noopener"
+                  >X</a
+                >
+                and
+                <a
+                  href="https://linkedin.com/in/nilmamano"
+                  target="_blank"
+                  rel="noopener"
+                  >LinkedIn</a
+                >
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Competitors</th>
+              <td>
+                Omnigent (Databricks), qm (Y Combinator), Orca (Stably AI),
+                Munder Difflin, OpenClaw, Hermes Agent (Nous Research), Pi
+                (Earendil), AdaL (SylphAI), Cursor (Anysphere), Grok Bot
+                (SpaceXAI), Muse (Meta), Conductor (Melty Labs), Claude Squad,
+                Vibe Kanban (Bloop), Claude Code agent teams (Anthropic). See
+                <a href="/compare">the comparison</a>.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="faq">
+        <h2>Frequently asked questions</h2>
+
+        <h3 id="meta-harness">What is a meta-harness?</h3>
+        <p>
+          Claude Code and Codex are harnesses around models. A meta-harness sits
+          one level above them and runs them side by side. Isomux adds, among
+          other things, messaging between agents, a shared task board,
+          multiplayer, and a mobile UI.
+        </p>
+
+        <h3>Which agents does Isomux support?</h3>
+        <p>
+          Claude Code, Codex, and OpenCode. Codex and OpenCode come bundled with
+          Isomux; OpenCode needs Linux or macOS.
+        </p>
+
+        <h3>Do I need API keys?</h3>
+        <p>
+          No. Isomux works with your subscriptions: you sign in with your Claude
+          or ChatGPT plan from inside the office. OpenCode also offers free
+          models.
+        </p>
+
+        <h3>Is Isomux free?</h3>
+        <p>
+          Isomux is free for personal use and for organizations of up to 10
+          people, and anyone can evaluate, develop, and test with it. Larger
+          organizations need a
+          <a
+            href="https://github.com/nmamano/isomux/blob/main/COMMERCIAL-LICENSE.md"
+            target="_blank"
+            rel="noopener"
+            >commercial license</a
+          >
+          for production use, self-hosted or hosted, at
+          <a href="/enterprise#pricing">$25 per seat per month</a>, or $20 paid
+          yearly, minimum 10 seats. <a href="/hosted">Hosted Isomux</a> costs
+          $9/month (Entry) or $19/month (Poweruser) for the server; agents run
+          on your own Claude or ChatGPT plan.
+        </p>
+
+        <h3>Is Isomux open source?</h3>
+        <p>
+          It is source-available under the
+          <a
+            href="https://github.com/nmamano/isomux/blob/main/LICENSE"
+            target="_blank"
+            rel="noopener"
+            >Business Source License 1.1</a
+          >. Each version converts to the Apache License 2.0 two years after its
+          first release, and releases through v2026.9.10 remain available under
+          the MIT License.
+        </p>
+
+        <h3>What is the tech stack?</h3>
+        <p>
+          Isomux is written in TypeScript. The server runs on Bun and keeps the
+          office in plain files on disk, with no database. The browser UI is
+          React, kept in sync over WebSockets. Claude agents run through the
+          Claude Agent SDK, Codex agents through the Codex app server, and
+          OpenCode agents through the OpenCode server.
+        </p>
+
+        <h3>Where does my data live?</h3>
+        <p>
+          On the server that runs your office. A hosted office runs entirely on
+          your own server, with no Isomux cloud service in between, and keeps
+          seven daily backups.
+        </p>
+
+        <h3>Is Isomux ready for production?</h3>
+        <p>
+          It is in beta.
+          <a
+            href="https://github.com/nmamano/isomux/issues"
+            target="_blank"
+            rel="noopener"
+            >Bug reports welcome</a
+          >.
+        </p>
+      </section>
+
+      <section id="related">
+        <h2>Related projects</h2>
+        <p>
+          <a href="/compare">Isomux compared with other agent tools</a> puts
+          Isomux beside each of them, with a short description and sources.
+        </p>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-brand">
+        <a class="footer-name" href="/">Isomux</a>
+      </div>
+      <div class="footer-columns">
+        <div class="footer-column">
+          <h2>Product</h2>
+          <ul>
+            <li><a href="/hosted">Hosted</a></li>
+            <li><a href="/enterprise">Enterprise</a></li>
+            <li><a href="/compare">Compare</a></li>
+            <li><a href="/docs">Docs</a></li>
+            <li><a href="/docs/use-cases">Use cases</a></li>
+            <li>
+              <a
+                href="https://github.com/nmamano/isomux"
+                target="_blank"
+                rel="noopener"
+                >GitHub</a
+              >
+            </li>
+          </ul>
+        </div>
+        <div class="footer-column">
+          <h2>Company</h2>
+          <ul>
+            <li><a href="/about">About</a></li>
+            <li><a href="/contact">Contact</a></li>
+            <li><a href="/ai-instructions">AI instructions</a></li>
+            <li>
+              <a
+                href="https://nilmamano.com/blog/category/isomux"
+                target="_blank"
+                rel="noopener"
+                >Blog</a
+              >
+            </li>
+            <li>
+              <a href="https://nilmamano.com" target="_blank" rel="noopener"
+                >nilmamano.com</a
+              >
+            </li>
+          </ul>
+        </div>
+        <div class="footer-column">
+          <h2>Legal</h2>
+          <ul>
+            <li><a href="/hosted-terms">Terms</a></li>
+            <li><a href="/hosted-privacy">Privacy</a></li>
+            <li><a href="/hosted-refund">Refunds</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+
+    <script defer src="/analytics.js"></script>
+    <script defer src="/theme-toggle.js"></script>
+  </body>
+</html>

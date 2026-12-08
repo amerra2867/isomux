@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="canonical" href="https://isomux.com/hosted-privacy" />
+    <title>Privacy Policy - Hosted Isomux and Isomux for Enterprise</title>
+    <meta
+      name="description"
+      content="What Hosted Isomux and Isomux for Enterprise collect, what they cannot see, and how long anything is kept."
+    />
+
+    <!-- Favicon (same as app) -->
+    <link rel="icon" href="/favicon.png" sizes="192x192" type="image/png" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+
+    <!-- Theme color for mobile browsers (per system color scheme) -->
+    <meta
+      name="theme-color"
+      content="#0d1117"
+      media="(prefers-color-scheme: dark)"
+    />
+    <meta
+      name="theme-color"
+      content="#f4f6f9"
+      media="(prefers-color-scheme: light)"
+    />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <!-- Pre-paint theme resolution, same contract as the landing and the
+         hosted page. -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("isomux-theme");
+          if (saved) {
+            document.documentElement.setAttribute("data-theme", saved);
+            var lightIds = ["light", "solarized-light"];
+            document.documentElement.setAttribute(
+              "data-theme-mode",
+              lightIds.indexOf(saved) >= 0 ? "light" : "dark",
+            );
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="/footer.css" />
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+
+      /* Palette and theme blocks are kept identical to site/index.html and
+         site/hosted.html so every page stays in sync under every theme. */
+      :root {
+        --bg: #0a0e16;
+        --bg-surface: #161b22;
+        --bg-card: #1c2128;
+        --text: #f0f3f6;
+        --text-dim: #bcc5d0;
+        --accent: #50b86c;
+        --accent-hover: #3da85a;
+        --border: #30363d;
+        --max-width: 760px;
+        color-scheme: dark;
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f4f6f9;
+          --bg-surface: #ffffff;
+          --bg-card: #eef1f5;
+          --text: #1a2030;
+          --text-dim: #5a6a80;
+          --accent: #16803f;
+          --accent-hover: #116932;
+          --border: #d8dde6;
+          color-scheme: light;
+        }
+      }
+
+      :root[data-theme-mode="dark"] {
+        --bg: #0a0e16;
+        --bg-surface: #161b22;
+        --bg-card: #1c2128;
+        --text: #f0f3f6;
+        --text-dim: #bcc5d0;
+        --accent: #50b86c;
+        --accent-hover: #3da85a;
+        --border: #30363d;
+        color-scheme: dark;
+      }
+      :root[data-theme-mode="light"] {
+        --bg: #f4f6f9;
+        --bg-surface: #ffffff;
+        --bg-card: #eef1f5;
+        --text: #1a2030;
+        --text-dim: #5a6a80;
+        --accent: #16803f;
+        --accent-hover: #116932;
+        --border: #d8dde6;
+        color-scheme: light;
+      }
+
+      .theme-toggle {
+        position: absolute;
+        top: 16px;
+        right: 16px;
+        z-index: 90;
+        width: 38px;
+        height: 38px;
+        border-radius: 50%;
+        border: 1px solid var(--border);
+        background: var(--bg-surface);
+        color: var(--text-dim);
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        transition:
+          background 0.15s,
+          transform 0.15s;
+      }
+      .theme-toggle:hover {
+        background: var(--bg-card);
+        transform: scale(1.06);
+      }
+      .theme-toggle svg {
+        width: 18px;
+        height: 18px;
+      }
+
+      body {
+        font-family:
+          "Inter",
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Helvetica,
+          Arial,
+          sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+
+      h1,
+      h2 {
+        font-family:
+          "Space Grotesk",
+          -apple-system,
+          sans-serif;
+        letter-spacing: -0.01em;
+      }
+
+      .topbar {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 20px 24px 0;
+        font-size: 0.9rem;
+      }
+      .topbar a {
+        color: var(--text-dim);
+      }
+
+      main {
+        max-width: var(--max-width);
+        margin: 0 auto;
+        padding: 24px 24px 8px;
+      }
+
+      h1 {
+        font-size: 2rem;
+        font-weight: 700;
+        margin-bottom: 6px;
+      }
+
+      .updated {
+        color: var(--text-dim);
+        font-size: 0.9rem;
+        margin-bottom: 20px;
+      }
+
+      h2 {
+        font-size: 1.25rem;
+        font-weight: 700;
+        margin-top: 30px;
+        margin-bottom: 10px;
+      }
+
+      p,
+      ul {
+        margin-bottom: 12px;
+      }
+
+      ul {
+        padding-left: 20px;
+      }
+      li {
+        margin-bottom: 6px;
+      }
+
+      strong {
+        color: var(--text);
+        font-weight: 600;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.92rem;
+        margin-bottom: 12px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }
+      th {
+        color: var(--text);
+        font-weight: 600;
+      }
+      td {
+        color: var(--text-dim);
+      }
+
+      @media (max-width: 640px) {
+        main {
+          padding: 20px 16px 8px;
+        }
+        h1 {
+          font-size: 1.6rem;
+        }
+        .topbar {
+          padding: 20px 16px 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="topbar"><a href="/hosted">&larr; Hosted Isomux</a></div>
+
+    <main>
+      <h1>Privacy Policy</h1>
+      <p class="updated">Last updated: 10 November 2026</p>
+
+      <p>
+        Isomux LLC ("we") runs Hosted Isomux: we rent a server for you, set it
+        up with Isomux, and serve it at <code>yourname.isomux.app</code>. We
+        also sell Isomux for Enterprise seats, with accounts on
+        cloud.isomux.com. This policy covers both services and the isomux.com
+        website. It does not cover Isomux the source-available program itself,
+        which collects no data at all: no telemetry, no statistics, nothing sent
+        to us. It talks only to the services you set up, such as your model
+        providers.
+      </p>
+
+      <h2>What we collect</h2>
+      <p>
+        <strong>At signup:</strong> your email address and, if you sign in with
+        Google, the identifier Google assigns to your account. The office name
+        you pick becomes your web address. Addresses with HTTPS certificates
+        land in public certificate logs, so pick a name you don't mind strangers
+        seeing. Your browser creates a server administrator key. We receive its
+        public half and install it on your server so you can access it with the
+        private half. The private key is not sent to us. We keep the public key
+        only while we set up your server. After that, we keep only its
+        fingerprint, which confirms which key was installed. For safety reasons,
+        Isomux agents and the built-in terminal cannot act as a privileged user.
+        Only you can do so with the administrator key.
+      </p>
+      <p>
+        <strong>Payment:</strong> Stripe handles the card. We never see or store
+        card numbers. Stripe keeps your invoices. We keep billing details such
+        as your Stripe customer and subscription identifiers, subscription
+        status, plan, and latest invoice identifier.
+      </p>
+      <p>
+        <strong>Enterprise seats:</strong> if your company buys seats, we keep
+        the company name, the billing email, the name and title of the person
+        who signs the agreement, and which version of the agreement they signed.
+        For each office that joins, we keep a random office id, its member
+        count, when it last checked in, and the name your IT gives it.
+      </p>
+      <p>
+        <strong>Where you came from:</strong> the source and campaign tags of
+        the link that brought you, the name of the site that sent you (not its
+        full address), and the first isomux.com page you opened. We keep them as
+        part of your account record. Your browser holds them for up to 30 days.
+      </p>
+      <p>
+        <strong>Welcome tips:</strong> after your office is ready, we may email
+        you a few tips over its first two weeks. Each one has a link to
+        unsubscribe. We keep when your office first went live, which tips we
+        sent, and whether you unsubscribed. You can
+        <a href="/hosted-welcome">read the tips</a>.
+      </p>
+      <p>
+        <strong>Provisioning log:</strong> a structured record of setup steps,
+        with the time and outcome. It does not store raw commands or command
+        output.
+      </p>
+      <p>
+        <strong>Support:</strong> whatever you send us when you ask for help.
+        Support messages include rescue requests and our record of how we
+        handled them.
+      </p>
+
+      <h2>What we cannot see</h2>
+      <p>
+        Nothing inside your office passes through us. Your conversations, your
+        files, your agents' work, and the Claude and ChatGPT credentials you
+        sign in with from inside it never reach our systems, and once our setup
+        key is removed we have no way into the running office either. The one
+        exception is the rescue route in the next section, which happens only if
+        you ask for it in writing.
+      </p>
+      <p>
+        We hold an SSH key to your server while we set it up. If you confirm
+        from your office that you are in, we remove the key, prove the removal
+        by requiring a reconnect attempt to fail, and destroy our copy. If you
+        do not confirm, the server makes the key unusable seven days after
+        signup and removes it during cleanup. You can also confirm the result
+        yourself if you added your own SSH key at signup.
+      </p>
+
+      <h2>What we can still do, because we rent the server</h2>
+      <p>
+        We hold the account at the server provider, so we keep the controls any
+        renter keeps: reboot, power off, reinstall (which erases the disk), and
+        the provider's rescue console, which can reach the disk. We do not open
+        the rescue console unless you ask us to in writing about a specific
+        problem; we record what we do, and the access ends with the problem. The
+        <a href="/hosted-terms">terms of service</a> state this in full.
+      </p>
+
+      <h2>Who else handles your data</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Company</th>
+            <th>What for</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Google</td>
+            <td>
+              At sign-in, we keep only the email and account identifier Google
+              returns. We don't keep your name. On the Hosted Isomux signup
+              page, Google Analytics counts page visits and receives the page
+              name, rough location, and device type, but not the office name,
+              signup errors, or referring page.
+            </td>
+          </tr>
+          <tr>
+            <td>Stripe</td>
+            <td>Payments and invoices.</td>
+          </tr>
+          <tr>
+            <td>Resend</td>
+            <td>
+              Sends the sign-in links and the welcome tips we email you, and
+              brings messages from the enterprise contact form to our mailbox.
+              It receives your email address and the message.
+            </td>
+          </tr>
+          <tr>
+            <td>Contabo</td>
+            <td>
+              The VPS provider your server is rented from. It can reach the
+              machine; its own privacy policy governs what it may do with that
+              access. We also run the account dashboard and keep the account,
+              subscription, setup status, and operational records on a Contabo
+              server. The isomux.com website runs on a Contabo server too.
+            </td>
+          </tr>
+          <tr>
+            <td>Cloudflare</td>
+            <td>
+              DNS for your address. It also serves the isomux.com website, so it
+              sees your visits. Its Turnstile check makes sure a person sends
+              the enterprise contact form; see the
+              <a
+                href="https://www.cloudflare.com/turnstile-privacy-policy/"
+                target="_blank"
+                rel="noopener"
+                >Turnstile Privacy Addendum</a
+              >.
+            </td>
+          </tr>
+          <tr>
+            <td>Anthropic</td>
+            <td>Answers from the chat widget on isomux.com.</td>
+          </tr>
+          <tr>
+            <td>Discord</td>
+            <td>
+              Conversations with the isomux.com chat widget are relayed there -
+              never your office's chats.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        If we change any of these, this list changes with it, with the same
+        notice as any other change to this policy.
+      </p>
+
+      <h2>How long we keep it</h2>
+      <p>
+        <strong>Your server:</strong> it runs through the period you paid for.
+        At the end of that period, it is powered off and access stops. After 14
+        days, we ask the provider to delete it as soon as the provider permits.
+        The provider controls the exact deletion time.
+      </p>
+      <p>
+        <strong>If payment fails:</strong> Stripe retries first. If the retries
+        run out, we power the server off and email you the date it will be
+        deleted, at least 14 days away. Service resumes if payment succeeds
+        before then. On that date, we ask the provider to delete it.
+      </p>
+      <p>
+        <strong>Billing records:</strong> kept as long as tax and accounting law
+        requires.
+      </p>
+
+      <h2>Backups</h2>
+      <p>
+        Isomux keeps seven daily backups on your server. You can keep external
+        copies for additional protection.
+      </p>
+
+      <h2>The isomux.com website and Hosted Isomux signup page</h2>
+      <p>
+        The isomux.com website and the Hosted Isomux signup page count page
+        visits with Google Analytics. It records the page, your rough location,
+        and your device type; on isomux.com, it also records where you came
+        from. The Hosted Isomux signup page sends no office name, signup error,
+        or referring page. The isomux.com web server keeps its request logs for
+        up to 7 days. The chat widget sends your messages to Anthropic to write
+        the answer, and also relays the conversation, your IP address, your
+        browser string, and the page you were on to a private channel we read,
+        so we can see what people are asking. Do not type anything private into
+        it. The contact form on the enterprise page sends your email address,
+        company, and message to our mailbox by email, and we keep them nowhere
+        else.
+      </p>
+
+      <h2>Your data</h2>
+      <p>
+        Write to <a href="mailto:llc@isomux.com">llc@isomux.com</a> to ask what
+        data we currently hold about you or ask us to delete it. The data that
+        has no scheduled deletion is: your account record, the provisioning log,
+        support messages, contact form messages, and chatbot transcripts.
+      </p>
+
+      <h2>Changes</h2>
+      <p>
+        If we change this policy we will say so on this page before the change
+        takes effect.
+      </p>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-brand">
+        <a class="footer-name" href="/">Isomux</a>
+      </div>
+      <div class="footer-columns">
+        <div class="footer-column">
+          <h2>Product</h2>
+          <ul>
+            <li><a href="/hosted">Hosted</a></li>
+            <li><a href="/enterprise">Enterprise</a></li>
+            <li><a href="/compare">Compare</a></li>
+            <li><a href="/docs">Docs</a></li>
+            <li><a href="/docs/use-cases">Use cases</a></li>
+            <li>
+              <a
+                href="https://github.com/nmamano/isomux"
+                target="_blank"
+                rel="noopener"
+                >GitHub</a
+              >
+            </li>
+          </ul>
+        </div>
+        <div class="footer-column">
+          <h2>Company</h2>
+          <ul>
+            <li><a href="/about">About</a></li>
+            <li><a href="/contact">Contact</a></li>
+            <li><a href="/ai-instructions">AI instructions</a></li>
+            <li>
+              <a
+                href="https://nilmamano.com/blog/category/isomux"
+                target="_blank"
+                rel="noopener"
+                >Blog</a
+              >
+            </li>
+            <li>
+              <a href="https://nilmamano.com" target="_blank" rel="noopener"
+                >nilmamano.com</a
+              >
+            </li>
+          </ul>
+        </div>
+        <div class="footer-column">
+          <h2>Legal</h2>
+          <ul>
+            <li><a href="/hosted-terms">Terms</a></li>
+            <li><a href="/hosted-privacy">Privacy</a></li>
+            <li><a href="/hosted-refund">Refunds</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+
+    <script defer src="/analytics.js"></script>
+    <script defer src="/theme-toggle.js"></script>
+  </body>
+</html>

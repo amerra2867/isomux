@@ -1,0 +1,5052 @@
+/**
+ * Provider-neutral safety policy for isomux agents.
+ *
+ * Evaluates provider-neutral proposed actions. Eight concerns:
+ *
+ *   1. Git safety - block destructive git commands (checkout --, reset --hard, etc.)
+ *   2. Filesystem safety - block rm -rf and similar
+ *   3. Isomux config protection - block all writes to ~/.isomux/
+ *   4. Secrets protection - block reads of .env, private keys, credentials, etc.
+ *   5. Network safety - block recognized outbound tunnel launch commands
+ *   6. Process safety - block killing processes by name pattern (pkill/killall)
+ *   7. Admin socket - block using admin.sock, which mints owner sign-in links
+ *   8. Process environments - block reads of another process's environment
+ *
+ * Read operations on ~/.isomux/ are always allowed (agents need discovery/logs).
+ */
+
+import {
+  claudeToolsForStop,
+  stopHasPack,
+  type AgentAccess,
+} from "../shared/agent-access.ts";
+import { lstatSync, readFileSync, realpathSync } from "fs";
+import { homedir } from "os";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  normalize,
+  relative,
+  resolve,
+  sep,
+} from "path";
+import {
+  codexLoginFile,
+  isBackendCredentialPath,
+} from "./backend-credential-paths.ts";
+import {
+  isCredentialStorePath,
+  realOrNearest,
+} from "./credential-store-paths.ts";
+import { STATE_ROOT } from "./config.ts";
+import {
+  isProtectedUnitEntry,
+  officeUnitFromCgroup,
+  unitPrefixFor,
+} from "./office-units.ts";
+import { AGENT_ROOT, AGENT_ROOT_IS_DEFAULT } from "./split/roots.ts";
+
+// The write-protection root follows the active state root, so a test that
+// redirects ISOMUX_HOME protects its temp dir rather than the real one.
+// NOTE: the literal "~/.isomux" patterns in the command-text checks below are
+// deliberately NOT derived from this - they match what an agent literally
+// typed, not resolved app state. Do not replace those literals with STATE_ROOT.
+const ISOMUX_DIR = STATE_ROOT;
+
+// Variables Isomux sets to paths at or below the state root. A shell write
+// target that names one is a write to office state, whatever its value.
+export const STATE_PATH_VARIABLES: readonly string[] = [
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "ISOMUX_HOME",
+  "SSL_CERT_FILE",
+  "NODE_EXTRA_CA_CERTS",
+  "CODEX_CA_CERTIFICATE",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+  "GIT_SSL_CAINFO",
+  "CARGO_HTTP_CAINFO",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME",
+];
+
+// Variables Isomux sets under the state root for one engine only, which the
+// hook does not treat as state paths, with the reason. The policy context
+// gives their values (shellHome, shellTmpDir), so a target resolves through
+// them like any path.
+export const STATE_PATH_EXCLUSIONS: Readonly<Record<string, string>> = {
+  HOME:
+    "The OpenCode server runs with a profile home; agent shells on every " +
+    "engine get the real home, and agents write there all the time.",
+  TMPDIR:
+    "Agent shells on every engine get the real one, and agents write " +
+    "their scratch files there.",
+};
+
+export type PolicyDecision =
+  { decision: "allow" } | { decision: "deny"; reason: string };
+
+export type ProposedAction =
+  | { kind: "shell"; command: unknown }
+  | { kind: "read-files"; toolName: string; input: unknown }
+  | { kind: "write-files"; toolName: string; input: unknown }
+  | { kind: "read-and-write-files"; toolName: string; input: unknown }
+  | { kind: "patch-files"; toolName: string; patch: unknown }
+  | { kind: "uncovered-tool"; toolName: string; input: unknown };
+
+// codexHome is the CODEX_HOME the agent runs with; its auth.json is a login
+// even when the directory name matches none of the known shapes. shellHome
+// and shellTmpDir are the HOME and TMPDIR the agent's shell runs with when
+// they can differ from the hook's own (the OpenCode safety plugin runs in a
+// server with the profile's).
+export type PolicyContext = {
+  cwd?: unknown;
+  codexHome?: string | null;
+  shellHome?: string | null;
+  shellTmpDir?: string | null;
+  // The office's own systemd user unit (office-units.ts). Undefined: read
+  // from /proc/self/cgroup once. A test seam.
+  officeUnit?: string | null;
+  // An agent below standard: its file tools stay inside its folder.
+  confine?: FolderConfinement;
+};
+
+// The folder an agent below standard may use. folder: the agent's folder at
+// the folder and web stops; null at chat and office, which have no file
+// tools. Reads resolve symlinks and stay inside the folder; writes refuse any
+// symlink on the way and the engine and repository config at any depth; no
+// shell.
+export interface FolderConfinement {
+  access: AgentAccess;
+  folder: string | null;
+  // OpenCode: the exact tool names the session allows (the session rules,
+  // openCodeAllowedTools). Absent: Claude's list for the stop.
+  tools?: readonly string[];
+}
+
+// Names that configure an engine, a repository or a shell when they sit in a
+// folder: a write never reaches them, at any depth. Held in the form
+// confinedName gives.
+const CONFINED_WRITE_DENY: ReadonlySet<string> = new Set(
+  [
+    ".claude",
+    ".codex",
+    ".opencode",
+    ".agents",
+    ".git",
+    ".vscode",
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    ".envrc",
+  ].map(confinedName),
+);
+
+// A path part as a case-insensitive file system (macOS) matches it: without
+// the code points HFS+ ignores in names, and case folded. Upper then lower
+// case also folds the long s and the Kelvin sign to ASCII.
+function confinedName(part: string): string {
+  return part
+    .replace(/[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/g, "")
+    .toUpperCase()
+    .toLowerCase();
+}
+
+const OFFICE_MCP_TOOL_PREFIX = "mcp__isomux__";
+
+// The decision for `action` under `confine`, before the ordinary checks. A
+// tool off the stop's list is denied, whatever else lets it through.
+export function checkConfinedAction(
+  action: ProposedAction,
+  confine: FolderConfinement,
+): PolicyDecision {
+  const toolName = action.kind === "shell" ? "Bash" : action.toolName;
+  // OpenCode's names are lower case; its adapter keeps Claude's case for
+  // the policy's tool entries (Grep, Glob).
+  const listed = confine.tools
+    ? confine.tools.includes(toolName.toLowerCase())
+    : toolName.startsWith(OFFICE_MCP_TOOL_PREFIX)
+      ? stopHasPack(confine.access)
+      : (claudeToolsForStop(confine.access) ?? []).includes(toolName);
+  if (!listed)
+    return deny(
+      `${toolName} is not available to this agent. Use the tools you have.`,
+    );
+  switch (action.kind) {
+    case "uncovered-tool":
+      return allow();
+    case "shell":
+      return deny(`${toolName} is not available to this agent.`);
+    case "patch-files":
+      return confine.tools
+        ? confinedPatch(toolName, action.patch, confine.folder)
+        : deny(`${toolName} is not available to this agent.`);
+    case "read-files":
+      return confinedRead(action.toolName, action.input, confine.folder);
+    case "write-files":
+    case "read-and-write-files":
+      return confinedWrite(action.toolName, action.input, confine.folder);
+  }
+}
+
+function outsideFolder(toolName: string): PolicyDecision {
+  return deny(`${toolName} reaches only files inside your folder.`);
+}
+
+// The real path of `path`, or of its nearest existing ancestor with the rest
+// appended, so a missing file is judged by the folder it would be in.
+function realPathOrAncestor(path: string): string {
+  let current = path;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...rest.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return path;
+      rest.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function within(child: string, parent: string): boolean {
+  return (
+    child === parent ||
+    child.startsWith(parent.endsWith(sep) ? parent : parent + sep)
+  );
+}
+
+function stringField(input: unknown, key: string): string | undefined {
+  const value = (input as Record<string, unknown> | null)?.[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+// The fixed directory before the first glob character of an absolute
+// pattern.
+function globPrefix(pattern: string): string {
+  const parts = pattern.split("/");
+  const fixed: string[] = [];
+  for (const part of parts) {
+    if (/[*?[\]{}]/.test(part)) break;
+    fixed.push(part);
+  }
+  return fixed.join("/") || "/";
+}
+
+function confinedRead(
+  toolName: string,
+  input: unknown,
+  folder: string | null,
+): PolicyDecision {
+  if (folder === null) return outsideFolder(toolName);
+  const realFolder = realPathOrAncestor(resolve(folder));
+  const paths: string[] = [];
+  for (const key of ["file_path", "notebook_path", "path"]) {
+    const value = stringField(input, key);
+    if (value) paths.push(value);
+  }
+  // Glob's pattern, and Grep's file pattern, which OpenCode's grep names
+  // include and its adapter passes as glob.
+  const pattern =
+    toolName === "Glob"
+      ? stringField(input, "pattern")
+      : toolName === "Grep"
+        ? stringField(input, "glob")
+        : undefined;
+  if (pattern) {
+    // Glob expands braces, so "{..,sub}" goes up and "{/etc,sub}" is an
+    // absolute path: any ".." and any brace alternative that starts at a
+    // root or at home is denied.
+    if (pattern.includes("..") || /(^~)|([{,]\s*[/\\~])/.test(pattern))
+      return outsideFolder(toolName);
+    if (isAbsolute(pattern)) paths.push(globPrefix(pattern));
+  }
+  for (const path of paths) {
+    if (path.startsWith("~")) return outsideFolder(toolName);
+    if (!within(realPathOrAncestor(resolve(folder, path)), realFolder))
+      return outsideFolder(toolName);
+  }
+  return allow();
+}
+
+function confinedWrite(
+  toolName: string,
+  input: unknown,
+  folder: string | null,
+): PolicyDecision {
+  if (folder === null) return outsideFolder(toolName);
+  const path =
+    stringField(input, "file_path") ??
+    stringField(input, "notebook_path") ??
+    stringField(input, "path");
+  if (!path || path.startsWith("~")) return outsideFolder(toolName);
+  const given = resolve(folder);
+  const realFolder = realPathOrAncestor(given);
+  const target = resolve(folder, path);
+  const rel = within(target, given)
+    ? relative(given, target)
+    : within(target, realFolder)
+      ? relative(realFolder, target)
+      : null;
+  if (rel === null || rel === "") return outsideFolder(toolName);
+  const parts = rel.split(sep);
+  const settings = parts.find((part) =>
+    CONFINED_WRITE_DENY.has(confinedName(part)),
+  );
+  if (settings !== undefined)
+    return deny(
+      `${toolName} may not write engine or repository settings (${settings}).`,
+    );
+  // No symlink on the way: each existing component is a real file or folder.
+  let current = realFolder;
+  for (const part of parts) {
+    current = join(current, part);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch {
+      break;
+    }
+    if (stat.isSymbolicLink())
+      return deny(
+        `${toolName} may not write through a symlink in your folder.`,
+      );
+  }
+  return allow();
+}
+
+// A patch (OpenCode's patch, Codex's apply_patch envelope): every file it
+// names, the target of a move included, under the folder write rule. A patch
+// whose files cannot be read is denied.
+function confinedPatch(
+  toolName: string,
+  patch: unknown,
+  folder: string | null,
+): PolicyDecision {
+  const paths = extractApplyPatchPaths(patch);
+  if (!paths || paths.length === 0) return outsideFolder(toolName);
+  for (const path of paths) {
+    const decision = confinedWrite(toolName, { file_path: path }, folder);
+    if (decision.decision === "deny") return decision;
+  }
+  return allow();
+}
+
+const ALLOW: PolicyDecision = Object.freeze({ decision: "allow" });
+
+function deny(reason: string): PolicyDecision {
+  return { decision: "deny", reason };
+}
+
+function allow(): PolicyDecision {
+  return ALLOW;
+}
+
+// The way to the member a shell refusal names. "ask": an ask that holds the
+// command, which the member runs with one tap (task 0faacc4e). "none": the
+// reason says it, as for a read of secrets, whose output a run would give to
+// the agent.
+type MemberRoute = "ask" | "none";
+
+function denyMessage(
+  reason: string,
+  command: string,
+  route: MemberRoute = "ask",
+): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      `Reason: ${reason}\n\n` +
+      `Command: ${command}` +
+      (route === "ask"
+        ? `\n\nIf this command is truly needed, open an ask with it in ` +
+          `\`commands\`: the member can run it with one tap.`
+        : ""),
+  );
+}
+
+// The root-or-home rm pattern. destructiveReason skips it when no operand is
+// a root or home path, so a mixed temp line gets the generic rm reason.
+const RM_ROOT_OR_HOME = /rm\s+-(?=[a-zA-Z]*[rR])(?=[a-zA-Z]*f)[a-zA-Z]*\s+[/~]/;
+
+const DESTRUCTIVE_PATTERNS: [RegExp, string][] = [
+  [
+    /git\s+checkout\s+--\s+/,
+    "git checkout -- discards uncommitted changes permanently. Use 'git stash' first.",
+  ],
+  [
+    /git\s+checkout\s+(?!-b\b)(?!--orphan\b)[^\s]+\s+--\s+/,
+    "git checkout <ref> -- <path> overwrites working tree. Use 'git stash' first.",
+  ],
+  [
+    /git\s+restore\s+(?!--staged\b)(?!-S\b)/,
+    "git restore discards uncommitted changes. Use 'git stash' or 'git diff' first.",
+  ],
+  [
+    /git\s+restore\s+.*(?:--worktree|-W\b)/,
+    "git restore --worktree/-W discards uncommitted changes permanently.",
+  ],
+  [
+    /git\s+reset\s+--hard/,
+    "git reset --hard destroys uncommitted changes. Use 'git stash' first.",
+  ],
+  [/git\s+reset\s+--merge/, "git reset --merge can lose uncommitted changes."],
+  [
+    /git\s+clean\s+-[a-z]*f/,
+    "git clean -f removes untracked files permanently. Review with 'git clean -n' first.",
+  ],
+  // Force operations
+  // Note: (?![-a-z]) ensures we only block bare --force, not --force-with-lease
+  [
+    /git\s+push\s+.*--force(?![-a-z])/,
+    "Force push can destroy remote history. Use --force-with-lease if necessary.",
+  ],
+  [
+    /git\s+push\s+.*-f\b/,
+    "Force push (-f) can destroy remote history. Use --force-with-lease if necessary.",
+  ],
+  [
+    /git\s+branch\s+-D\b/,
+    "git branch -D force-deletes without merge check. Use -d for safety.",
+  ],
+  // 2. Filesystem safety - destructive rm commands
+  // Note: [rR] because both -r and -R mean recursive in GNU coreutils
+  // Specific root/home pattern MUST come before generic pattern
+  [
+    RM_ROOT_OR_HOME,
+    "rm -rf on root or home paths is EXTREMELY DANGEROUS. This command will NOT be executed.",
+  ],
+  [
+    /rm\s+-(?=[a-zA-Z]*[rR])(?=[a-zA-Z]*f)[a-zA-Z]*/,
+    "rm -rf is destructive and requires human approval. Tell the member what you want to delete and why.",
+  ],
+  // Catch rm with separate -r and -f flags (e.g., rm -r -f, rm -f -r)
+  [
+    /rm\s+(-[a-zA-Z]+\s+)*-[rR]\s+(-[a-zA-Z]+\s+)*-f|rm\s+(-[a-zA-Z]+\s+)*-f\s+(-[a-zA-Z]+\s+)*-[rR]/,
+    "rm with separate -r -f flags is destructive and requires human approval.",
+  ],
+  // Catch rm with long options (--recursive, --force)
+  [
+    /rm\s+.*--recursive.*--force|rm\s+.*--force.*--recursive/,
+    "rm --recursive --force is destructive and requires human approval.",
+  ],
+  [
+    /git\s+stash\s+drop/,
+    "git stash drop permanently deletes stashed changes. List stashes first.",
+  ],
+  [
+    /git\s+stash\s+clear/,
+    "git stash clear permanently deletes ALL stashed changes.",
+  ],
+];
+
+// Anchored: destructiveReason tests them against the command that runs, from
+// its name on, so an operand cannot supply another command's exception.
+const SAFE_PATTERNS: RegExp[] = [
+  /^git\s+checkout\s+-b\s+/, // Creating new branch
+  /^git\s+checkout\s+--orphan\s+/, // Creating orphan branch
+  /^git\s+restore\s+--staged\s+(?!.*--worktree)(?!.*-W\b)/, // Unstaging only (safe)
+  /^git\s+restore\s+-S\s+(?!.*--worktree)(?!.*-W\b)/, // Unstaging short form (safe)
+  /^git\s+clean\s+-[a-z]*n[a-z]*/, // Dry run (-n, -fn, -nf, etc.)
+  /^git\s+clean\s+--dry-run/, // Dry run (long form)
+];
+
+function normalizeAbsolutePaths(cmd: string): string {
+  if (!cmd) return cmd;
+  let result = cmd.replace(/^\/(?:[^\s/]*\/)*s?bin\/rm(?=\s|$)/, "rm");
+  result = result.replace(/^\/(?:[^\s/]*\/)*s?bin\/git(?=\s|$)/, "git");
+  return result;
+}
+
+// A heredoc body is data on a command's stdin, not command text, so nothing in
+// it should ever be matched as a command. Getting that wrong is not theoretical:
+// an agent sending a report with `jq -Rs '{text: .}' <<'EOF' … EOF | curl …`
+// had it blocked as a write to ~/.isomux/, because the report's prose was read
+// as commands.
+//
+// The shape that got through is the ordinary one: bash starts the body on the
+// line AFTER the operator's line, so the operator can be followed by the rest
+// of the pipeline. A regex that expects a newline right after the delimiter
+// misses exactly that. Bodies are therefore found the way bash finds them -
+// per line, with the delimiter matched on a line of its own.
+
+/**
+ * A heredoc opened on a line: `<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`.
+ * `expand` follows bash's rule - quoting any part of the delimiter makes the
+ * body literal; an unquoted delimiter leaves substitutions in it live.
+ */
+type Heredoc = { delimiter: string; stripTabs: boolean; expand: boolean };
+
+/**
+ * Where the scan stands: `'…'`, `"…"`, `$'…'`, `$( … )`, a bare `( … )`,
+ * `${ … }` or a backtick span. A `"` inside `$( … )` within `"…"` opens a new
+ * string, so the scan keeps a stack of these, not one quote character.
+ */
+type ShellContext =
+  "single" | "double" | "ansi" | "command" | "paren" | "brace" | "backtick";
+
+/**
+ * The heredocs opened on one line, in the order their bodies follow it, and
+ * the contexts still open at its end. `open` is the stack the line starts in:
+ * a string that spans lines (`python3 -c "…"`) leaves the next line inside it.
+ *
+ * Everything here exists to avoid a phantom: a `<<` read as an operator when
+ * it is not one takes the lines below it out of view as though they were data.
+ * So quotes are tracked across lines and through `"$( … )"`, `"${ … }"` and
+ * backticks (`echo "$(echo "<<X")"`), a comment ends the scan, `<<<` is a
+ * here-string with no body, and an arithmetic span is skipped whole because
+ * `<<` inside it is a bit shift.
+ *
+ * A known fail-open limit: a case pattern's bare `)` inside `$( … )` closes
+ * the substitution early, as matchParen does. In `"$(case a in a) …)"` a
+ * later `"` is then read as the end of the outer string, and a `<<X` after it
+ * opens a phantom heredoc that hides the lines below.
+ */
+function heredocsOpenedOn(
+  line: string,
+  open: readonly ShellContext[] = [],
+): { docs: Heredoc[]; open: ShellContext[] } {
+  const found: Heredoc[] = [];
+  const stack = [...open];
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    const context = stack[stack.length - 1];
+    if (context === "single") {
+      if (ch === "'") stack.pop();
+      i++;
+      continue;
+    }
+    if (context === "ansi") {
+      if (ch === "\\") i += 2;
+      else {
+        if (ch === "'") stack.pop();
+        i++;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && line[i + 1] === "(" && line[i + 2] === "(") {
+      // Arithmetic, where `<<` is a bit shift: `$((1 << 20))`.
+      i = matchParen(line, i + 1) + 1;
+      continue;
+    }
+    if (ch === "$" && line[i + 1] === "(") {
+      stack.push("command");
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && line[i + 1] === "{") {
+      stack.push("brace");
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      if (context === "backtick") stack.pop();
+      else stack.push("backtick");
+      i++;
+      continue;
+    }
+    if (context === "double") {
+      if (ch === '"') stack.pop();
+      i++;
+      continue;
+    }
+    // Unquoted from here: the top level or inside a substitution.
+    if (ch === "$" && line[i + 1] === "'") {
+      stack.push("ansi");
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      stack.push(ch === "'" ? "single" : "double");
+      i++;
+      continue;
+    }
+    if (context === "brace") {
+      // `${x#pat}` and `${x:-<<X}` hold an operator and a word, not a
+      // comment or a heredoc.
+      if (ch === "}") stack.pop();
+      i++;
+      continue;
+    }
+    if (ch === ")" && (context === "command" || context === "paren")) {
+      stack.pop();
+      i++;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /[\s;&|()]/.test(line[i - 1]))) {
+      break; // a comment: `# heredocs are written <<EOF` opens nothing
+    }
+    if (ch === "(" && line[i + 1] === "(") {
+      // Arithmetic in the bare `(( x << 2 ))` spelling.
+      i = matchParen(line, i) + 1;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push("paren");
+      i++;
+      continue;
+    }
+    if (ch !== "<" || line[i + 1] !== "<") {
+      i++;
+      continue;
+    }
+    if (line[i + 2] === "<") {
+      i += 3; // here-string: its word is data on the same line, not a body
+      continue;
+    }
+    i += 2;
+    let stripTabs = false;
+    if (line[i] === "-") {
+      stripTabs = true;
+      i++;
+    }
+    while (line[i] === " " || line[i] === "\t") i++;
+    // The delimiter word, which may be quoted in whole or in part.
+    let delimiter = "";
+    let expand = true;
+    let inner: string | null = null;
+    while (i < line.length) {
+      const c = line[i];
+      if (inner) {
+        if (c === inner) inner = null;
+        else delimiter += c;
+        i++;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        inner = c;
+        expand = false;
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        expand = false;
+        if (i + 1 < line.length) delimiter += line[i + 1];
+        i += 2;
+        continue;
+      }
+      if (/[\s;&|<>()]/.test(c)) break;
+      delimiter += c;
+      i++;
+    }
+    if (delimiter) found.push({ delimiter, stripTabs, expand });
+  }
+  return { docs: found, open: stack };
+}
+
+/**
+ * The command substitutions inside a string - the only part of an unquoted
+ * heredoc body that still runs. `matchParen` lives with the command parser
+ * below; the two share the same idea of where a `$( … )` ends.
+ *
+ * A backslash escapes `$`, a backtick, and itself in an unquoted body, so
+ * `\$(pkill …)` is text an agent is quoting, not a command. `\\`
+ * consumes itself and leaves the substitution after it live.
+ */
+function extractSubstitutions(text: string): string {
+  const parts: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") {
+      i++; // whatever follows is literal
+      continue;
+    }
+    if (text[i] === "$" && text[i + 1] === "(") {
+      const end = matchParen(text, i + 1);
+      parts.push(text.slice(i, end + 1));
+      i = end;
+    } else if (text[i] === "`") {
+      const end = text.indexOf("`", i + 1);
+      const stop = end === -1 ? text.length - 1 : end;
+      parts.push(text.slice(i, stop + 1));
+      i = stop;
+    }
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Drop every heredoc body, keeping the command lines around it.
+ *
+ * A quoted delimiter (`<<'EOF'`) makes the body wholly literal, so it goes.
+ * An unquoted one (`<<EOF`) still expands the body, so `$(pkill …)` inside it
+ * really does run - those substitutions are kept and only the prose around
+ * them is dropped.
+ *
+ * A body with no terminator ends at the end of the input, which is what bash
+ * does: it warns, closes the heredoc there, and runs the command anyway. The
+ * lines below an unterminated `<<` are body, never commands, so keeping them
+ * would only invent denials. Not opening a phantom heredoc in the first place
+ * is `heredocsOpenedOn`'s job.
+ */
+function stripHeredocBodies(cmd: string): string {
+  if (!cmd.includes("<<")) return cmd;
+  const lines = cmd.split("\n");
+  const kept: string[] = [];
+  let open: ShellContext[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    kept.push(lines[i]);
+    const opened = heredocsOpenedOn(lines[i], open);
+    open = opened.open;
+    for (const doc of opened.docs) {
+      let end = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        const line = doc.stripTabs ? lines[j].replace(/^\t+/, "") : lines[j];
+        if (line === doc.delimiter) {
+          end = j;
+          break;
+        }
+      }
+      const bodyEnd = end === -1 ? lines.length : end;
+      if (doc.expand) {
+        const live = extractSubstitutions(
+          lines.slice(i + 1, bodyEnd).join("\n"),
+        );
+        if (live) kept.push(live);
+      }
+      i = bodyEnd; // body and terminator both drop out
+      if (end === -1) break; // nothing after an unterminated body
+    }
+  }
+  return kept.join("\n");
+}
+
+// Copy-like commands: only the destination (copyOperands) is a write target.
+// Reading from ~/.isomux/ via these is fine; only writing to it should be
+// blocked. A source that is a sensitive file is a read of it, as `cat` is.
+const COPY_COMMANDS = ["cp", "rsync", "scp", "install"];
+
+// Per command, the flags that take the next word as their value, so the value
+// is not taken for a source. A flag in no set takes nothing, which can only
+// over-block. Optional-argument long options (`--backup`, `--preserve`) take
+// a value only with `=`, so they stay out. mv and ln give a file a new name
+// the way a copy does: their sources are reads too.
+const SAME_NAME_FLAGS = ["-S", "--suffix", "-t", "--target-directory"];
+const COPY_VALUE_FLAGS: Record<string, Set<string>> = {
+  cp: new Set([...SAME_NAME_FLAGS, "--sparse", "--no-preserve"]),
+  mv: new Set(SAME_NAME_FLAGS),
+  ln: new Set(SAME_NAME_FLAGS),
+  install: new Set([
+    ...SAME_NAME_FLAGS,
+    "-m",
+    "--mode",
+    "-o",
+    "--owner",
+    "-g",
+    "--group",
+    "--strip-program",
+  ]),
+  scp: new Set(["-c", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-D", "-X"]),
+  rsync: new Set([
+    "-e",
+    "--rsh",
+    "-f",
+    "--filter",
+    "-T",
+    "--temp-dir",
+    "-B",
+    "--block-size",
+    "-M",
+    "--remote-option",
+    "-@",
+    "--modify-window",
+    "--exclude",
+    "--include",
+    "--exclude-from",
+    "--include-from",
+    "--files-from",
+    "--rsync-path",
+    "--partial-dir",
+    "--backup-dir",
+    "--suffix",
+    "--compare-dest",
+    "--copy-dest",
+    "--link-dest",
+    "--chmod",
+    "--chown",
+    "--usermap",
+    "--groupmap",
+    "--port",
+    "--password-file",
+    "--log-file",
+    "--log-file-format",
+    "--out-format",
+    "--bwlimit",
+    "--timeout",
+    "--contimeout",
+    "--max-size",
+    "--min-size",
+    "--max-delete",
+    "--info",
+    "--debug",
+    "--iconv",
+    "--address",
+    "--sockopts",
+    "--outbuf",
+    "--skip-compress",
+    "--compress-level",
+    "--compress-choice",
+    "--checksum-choice",
+    "--stop-after",
+    "--stop-at",
+    "--write-batch",
+    "--only-write-batch",
+    "--read-batch",
+    "--max-alloc",
+    "--copy-as",
+    "--early-input",
+    "--protocol",
+    "--checksum-seed",
+    "--stderr",
+    "--cc",
+    "--zc",
+    "--zl",
+  ]),
+};
+const TARGET_DIRECTORY_FLAGS = new Set(["-t", "--target-directory"]);
+
+// GNU cp, mv, ln and install take any unambiguous prefix of a long option
+// (`cp --targ=dir`), so a name is resolved against the full list of each
+// (coreutils 9.4 `--help`). rsync and scp take no prefixes.
+const GNU_LONG_OPTIONS: Record<string, string[]> = {
+  cp: [
+    "archive",
+    "attributes-only",
+    "backup",
+    "context",
+    "copy-contents",
+    "debug",
+    "dereference",
+    "force",
+    "help",
+    "interactive",
+    "link",
+    "no-clobber",
+    "no-dereference",
+    "no-preserve",
+    "no-target-directory",
+    "one-file-system",
+    "parents",
+    "preserve",
+    "recursive",
+    "reflink",
+    "remove-destination",
+    "sparse",
+    "strip-trailing-slashes",
+    "suffix",
+    "symbolic-link",
+    "target-directory",
+    "update",
+    "verbose",
+    "version",
+  ],
+  mv: [
+    "backup",
+    "context",
+    "debug",
+    "force",
+    "help",
+    "interactive",
+    "no-clobber",
+    "no-copy",
+    "no-target-directory",
+    "strip-trailing-slashes",
+    "suffix",
+    "target-directory",
+    "update",
+    "verbose",
+    "version",
+  ],
+  ln: [
+    "backup",
+    "directory",
+    "force",
+    "help",
+    "interactive",
+    "logical",
+    "no-dereference",
+    "no-target-directory",
+    "physical",
+    "relative",
+    "suffix",
+    "symbolic",
+    "target-directory",
+    "verbose",
+    "version",
+  ],
+  install: [
+    "backup",
+    "compare",
+    "context",
+    "debug",
+    "directory",
+    "group",
+    "help",
+    "mode",
+    "no-target-directory",
+    "owner",
+    "preserve-context",
+    "preserve-timestamps",
+    "strip",
+    "strip-program",
+    "suffix",
+    "target-directory",
+    "verbose",
+    "version",
+  ],
+};
+
+/** The long option a word names: an exact name, else the one option it is a
+ *  prefix of. An ambiguous or unknown prefix makes the program exit with an
+ *  error, so it names nothing. */
+function longOptionName(command: string, name: string): string | null {
+  const options = GNU_LONG_OPTIONS[command];
+  if (!options) return name;
+  const bare = name.slice(2);
+  if (options.includes(bare)) return name;
+  const matches = options.filter((option) => option.startsWith(bare));
+  return matches.length === 1 ? `--${matches[0]}` : null;
+}
+
+/** What one copy-like command reads and writes. Only `--` ends the options:
+ *  these programs parse options after the shell removed the quotes, so
+ *  `cp '-t' dir file` is a -t. An input redirection is read; an output
+ *  redirection is neither (writeTargets adds it on its own). */
+function copyOperands(command: EffectiveCommand): {
+  sources: ShellWord[];
+  destinations: ShellWord[];
+} {
+  const valueFlags = COPY_VALUE_FLAGS[command.name] ?? new Set<string>();
+  const args = command.args;
+  const inputs: ShellWord[] = [];
+  const operands: ShellWord[] = [];
+  let target: ShellWord | undefined;
+  let directories = false;
+  let endOfOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (word.redirect) {
+      if (word.redirect === "input") inputs.push(word);
+      continue;
+    }
+    const tok = word.text;
+    if (endOfOptions || tok.length < 2 || !tok.startsWith("-")) {
+      operands.push(word);
+      continue;
+    }
+    if (tok === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    if (tok.startsWith("--")) {
+      const eq = tok.indexOf("=");
+      const name = longOptionName(
+        command.name,
+        eq === -1 ? tok : tok.slice(0, eq),
+      );
+      if (name === null) continue;
+      if (command.name === "install" && name === "--directory")
+        directories = true;
+      let value: ShellWord | undefined;
+      if (eq !== -1) value = { ...word, text: tok.slice(eq + 1) };
+      else if (valueFlags.has(name)) value = args[++i];
+      if (value && TARGET_DIRECTORY_FLAGS.has(name)) target = value;
+      continue;
+    }
+    // A cluster's first value letter takes the rest of it, or the next word.
+    for (let j = 1; j < tok.length; j++) {
+      const flag = `-${tok[j]}`;
+      if (command.name === "install" && flag === "-d") directories = true;
+      if (!valueFlags.has(flag)) continue;
+      const attached = tok.slice(j + 1);
+      const value = attached ? { ...word, text: attached } : args[++i];
+      if (value && TARGET_DIRECTORY_FLAGS.has(flag)) target = value;
+      break;
+    }
+  }
+  // install -d creates every operand as a directory and reads nothing.
+  if (directories) return { sources: inputs, destinations: operands };
+  if (target)
+    return { sources: [...inputs, ...operands], destinations: [target] };
+  // With one operand ln links it into the cwd, so it is read; for the others
+  // it stays the write target it always was.
+  if (operands.length === 1 && command.name === "ln")
+    return { sources: [...inputs, ...operands], destinations: [] };
+  return {
+    sources: [...inputs, ...operands.slice(0, -1)],
+    destinations: operands.slice(-1),
+  };
+}
+
+// Commands whose positional operands are write targets. Interpreters, text
+// processors, dd and truncate need command-specific handling in writeTargets:
+// their operands are programs, input files or option values, not destinations.
+const WRITE_COMMANDS = [
+  "cp",
+  "mv",
+  "rm",
+  "mkdir",
+  "rmdir",
+  "touch",
+  "chmod",
+  "chown",
+  "tee",
+  "install",
+  "rsync",
+  "scp",
+  "ln",
+];
+
+/** Exact basenames that are always sensitive */
+const SENSITIVE_EXACT: Set<string> = new Set([
+  ".env",
+  ".netrc",
+  ".pgpass",
+  ".my.cnf",
+  "credentials.json",
+  "service-account.json",
+  "service_account.json",
+]);
+
+/** SSH private key names, also for a glob prefix (id_*, id_ed*) */
+const SSH_KEY_STEMS = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+
+/** Patterns matched against the basename */
+const SENSITIVE_PATTERNS: RegExp[] = [
+  /^\.env\./, // .env.local, .env.production, .env.development, etc.
+  /\.pem$/, // TLS/SSH private keys
+  /\.key$/, // private key files
+  /\.p12$/, // PKCS#12 keystores
+  /\.pfx$/, // PKCS#12 (Windows naming)
+  /\.jks$/, // Java keystores
+  // SSH private keys. The public half (id_ed25519.pub) holds no secret, so a
+  // name that ends in .pub passes. The name is matched after the trailing-*
+  // strip, and a name whose fixed part ends in .pub cannot select the private
+  // key: id_ed25519.pub* passes, id_ed25519.p* and id_ed25519* do not.
+  new RegExp(`^(?:${SSH_KEY_STEMS.join("|")})(?!.*\\.pub$)`),
+];
+
+/** Bash commands that read file contents. Every bare operand is a path. */
+const FILE_READ_COMMANDS = [
+  "cat",
+  "head",
+  "tail",
+  "less",
+  "more",
+  "bat",
+  "batcat",
+  "strings",
+  "xxd",
+  "hexdump",
+  "od",
+  "base64",
+  "nl",
+  "tac",
+  "cut",
+  // Every operand counts, SQL included: a statement is never a sensitive name.
+  "sqlite3",
+];
+
+// Per-command grammar for the Bash-side readers.
+// `cat .env` is easy: every bare operand is a path. `grep`, `rg`, `sed` and
+// `awk` are not - their FIRST bare operand is the pattern or the script, so the
+// naive "check every non-flag word" rule denies `grep id_rsa ~/.ssh/config` for
+// something the agent was searching FOR, not reading.
+//
+// Telling the two apart needs to know, per command, which flags eat the next
+// token: `rg -r id_rsa KEY notes.txt` names no path at all (`-r` is rg's
+// --replace), while `grep -r id_rsa notes.txt` does (grep's -r is boolean
+// --recursive). The same letter, opposite arity, which is why this is keyed by
+// command name - the same reasoning as WRAPPER_FLAGS above.
+//
+// A flag in no set is UNKNOWN and treated as consuming NOTHING. That direction
+// is deliberate: guessing "consumes a value" would step over a real path and
+// miss a secret read, while guessing "stands alone" at worst checks a flag's
+// value as if it were a path, which can only over-block.
+type ReaderGrammar = {
+  /** Flags that consume the next token as their value. */
+  value: Set<string>;
+  /** Value flags whose value names a file the command reads - a pattern file
+   *  (`grep -f patterns`) or a file SELECTOR (`grep --include=.env`, which is
+   *  the same request as naming the file, and the same thing isSensitiveFile
+   *  already checks for the Grep tool's `glob` field). */
+  pathValue: Set<string>;
+  /** True when the first bare operand is a pattern/script rather than a path. */
+  firstOperandIsPattern: boolean;
+  /** Flags that SUPPLY the pattern/script, so every bare operand is a path. */
+  patternFlags: Set<string>;
+  /** pathValue flags whose value is a GLOB with rg's negation grammar, where a
+   *  leading `!` means "exclude". Only these: everywhere else a leading `!` is
+   *  an ordinary first character of a filename (`grep -f '!patterns.pem'`). */
+  negatableGlobs: Set<string>;
+};
+
+function plainReader(): ReaderGrammar {
+  // Deliberately empty flag sets: with no first-operand ambiguity to resolve,
+  // every non-flag token is a path candidate, exactly as it was before this
+  // table existed. A value that is not a path (`head -n 5 .env`: the `5`) gets
+  // checked and simply isn't sensitive.
+  return {
+    value: new Set(),
+    pathValue: new Set(),
+    firstOperandIsPattern: false,
+    patternFlags: new Set(),
+    negatableGlobs: new Set(),
+  };
+}
+
+const GREP_GRAMMAR: ReaderGrammar = {
+  value: new Set([
+    "-e",
+    "--regexp",
+    "-f",
+    "--file",
+    "-m",
+    "--max-count",
+    "-A",
+    "--after-context",
+    "-B",
+    "--before-context",
+    "-C",
+    "--context",
+    "-d",
+    "--directories",
+    "-D",
+    "--devices",
+    "--include",
+    "--exclude",
+    "--exclude-from",
+    "--exclude-dir",
+    "--label",
+    "--binary-files",
+    "--group-separator",
+  ]),
+  pathValue: new Set(["-f", "--file", "--exclude-from", "--include"]),
+  firstOperandIsPattern: true,
+  patternFlags: new Set(["-e", "--regexp", "-f", "--file"]),
+  // grep's --include has no negation grammar; --exclude is the negative form
+  // and is not a pathValue at all.
+  negatableGlobs: new Set(),
+};
+
+const RG_GRAMMAR: ReaderGrammar = {
+  value: new Set([
+    "-e",
+    "--regexp",
+    "-f",
+    "--file",
+    "-g",
+    "--glob",
+    "--iglob",
+    "-t",
+    "--type",
+    "-T",
+    "--type-not",
+    "--type-add",
+    "-m",
+    "--max-count",
+    "-A",
+    "--after-context",
+    "-B",
+    "--before-context",
+    "-C",
+    "--context",
+    "-M",
+    "--max-columns",
+    // rg's -r is --replace and takes a value; grep's -r is boolean --recursive.
+    "-r",
+    "--replace",
+    "-d",
+    "--max-depth",
+    "--max-filesize",
+    "--ignore-file",
+    "--path-separator",
+    "--sort",
+    "--sortr",
+    "--pre",
+    "--colors",
+    "-j",
+    "--threads",
+    "-E",
+    "--encoding",
+    "--context-separator",
+    "--field-match-separator",
+  ]),
+  pathValue: new Set([
+    "-f",
+    "--file",
+    "--ignore-file",
+    "-g",
+    "--glob",
+    "--iglob",
+  ]),
+  firstOperandIsPattern: true,
+  patternFlags: new Set(["-e", "--regexp", "-f", "--file"]),
+  negatableGlobs: new Set(["-g", "--glob", "--iglob"]),
+};
+
+const AG_GRAMMAR: ReaderGrammar = {
+  value: new Set([
+    "-A",
+    "--after",
+    "-B",
+    "--before",
+    "-C",
+    "--context",
+    "-m",
+    "--max-count",
+    "-G",
+    "--file-search-regex",
+    "--ignore",
+    "--path-to-ignore",
+    "--workers",
+  ]),
+  pathValue: new Set(["--path-to-ignore"]),
+  firstOperandIsPattern: true,
+  patternFlags: new Set(),
+  negatableGlobs: new Set(),
+};
+
+const SED_GRAMMAR: ReaderGrammar = {
+  // `-i` takes an OPTIONAL suffix that GNU sed only accepts attached (`-i.bak`),
+  // so on its own it consumes nothing and stays out of `value`.
+  value: new Set(["-e", "--expression", "-f", "--file", "-l", "--line-length"]),
+  pathValue: new Set(["-f", "--file"]),
+  firstOperandIsPattern: true,
+  patternFlags: new Set(["-e", "--expression", "-f", "--file"]),
+  negatableGlobs: new Set(),
+};
+
+const AWK_GRAMMAR: ReaderGrammar = {
+  value: new Set([
+    "-F",
+    "--field-separator",
+    "-v",
+    "--assign",
+    "-f",
+    "--file",
+    "--source",
+    "-e",
+    "--include",
+    "-i",
+  ]),
+  pathValue: new Set(["-f", "--file", "--include"]),
+  firstOperandIsPattern: true,
+  patternFlags: new Set(["-f", "--file", "--source", "-e"]),
+  negatableGlobs: new Set(),
+};
+
+const READER_GRAMMAR: Record<string, ReaderGrammar> = {
+  ...Object.fromEntries(FILE_READ_COMMANDS.map((c) => [c, plainReader()])),
+  grep: GREP_GRAMMAR,
+  egrep: GREP_GRAMMAR,
+  fgrep: GREP_GRAMMAR,
+  rgrep: GREP_GRAMMAR,
+  rg: RG_GRAMMAR,
+  ag: AG_GRAMMAR,
+  sed: SED_GRAMMAR,
+  awk: AWK_GRAMMAR,
+  gawk: AWK_GRAMMAR,
+  mawk: AWK_GRAMMAR,
+  nawk: AWK_GRAMMAR,
+};
+
+/**
+ * The path-valued arguments of one reader invocation.
+ *
+ * `args` comes from the shared shell parser (parseCommands -> commandCandidates),
+ * so quoting, wrappers, assignment prefixes, command substitutions and `bash -c`
+ * payloads are already resolved before we get here.
+ *
+ * One left-to-right pass collects operands and notes whether a pattern-supplying
+ * flag appeared; the first-operand drop happens at the END so it survives GNU's
+ * option permutation (`grep .env -e KEY` really does read .env).
+ */
+function readerPathOperands(args: ShellWord[], g: ReaderGrammar): string[] {
+  const operands: string[] = [];
+  const paths: string[] = [];
+  // rg spells an EXCLUSION as `-g '!*.pem'`. Excluding a file is not reading
+  // it, and treating it as a path would deny the safest form of the command.
+  // Scoped to the flags that actually have that grammar: for anything else a
+  // leading `!` is just the first character of a filename, and a redirect
+  // target (no flag) is never a glob.
+  const pushPath = (v: string, flag?: string) => {
+    if (flag && g.negatableGlobs.has(flag) && v.startsWith("!")) return;
+    paths.push(v);
+  };
+  let sawPatternFlag = false;
+  let endOfOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    // `cat < .env`: a file the command reads, but never a positional operand,
+    // so it must not be mistaken for the pattern slot.
+    if (arg.redirect) {
+      pushPath(arg.text);
+      continue;
+    }
+    const tok = arg.text;
+    if (!endOfOptions && tok === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    // A quoted word is data the shell handed over whole, never option syntax:
+    // `grep -- '-v'` and `sed 's/-x/y/'` are operands even though they start
+    // with a dash.
+    if (!endOfOptions && !arg.quoted && tok.length > 1 && tok.startsWith("-")) {
+      if (tok.startsWith("--")) {
+        const eq = tok.indexOf("=");
+        const name = eq === -1 ? tok : tok.slice(0, eq);
+        if (g.patternFlags.has(name)) sawPatternFlag = true;
+        if (eq !== -1) {
+          if (g.pathValue.has(name)) pushPath(tok.slice(eq + 1), name);
+        } else if (g.value.has(name)) {
+          const v = args[++i];
+          if (v !== undefined && g.pathValue.has(name)) pushPath(v.text, name);
+        }
+        continue;
+      }
+      // Short-option cluster: `-rn`, `-ie`, `-A3`. The first value-taking letter
+      // takes the rest of the cluster if non-empty, else the next token - GNU
+      // behaviour, and what makes `-ne PATTERN` read PATTERN as -e's value.
+      for (let j = 1; j < tok.length; j++) {
+        const f = `-${tok[j]}`;
+        if (g.patternFlags.has(f)) sawPatternFlag = true;
+        if (!g.value.has(f)) continue;
+        const attached = tok.slice(j + 1);
+        const v = attached.length ? attached : args[++i]?.text;
+        if (v !== undefined && g.pathValue.has(f)) pushPath(v, f);
+        break;
+      }
+      continue;
+    }
+    operands.push(tok);
+  }
+  if (g.firstOperandIsPattern && !sawPatternFlag) operands.shift();
+  return [...paths, ...operands];
+}
+
+/** The first sensitive file a bash line would read, or null.
+ *
+ *  Runs over collectCommands(), the same resolution the process-kill guard
+ *  uses, so a reader hidden behind a wrapper (`sudo cat .env`), an assignment
+ *  prefix (`X=1 cat .env`), a substitution inside double quotes
+ *  (`echo "$(cat .env)"`) or a `bash -c` payload is still seen. Input
+ *  redirections are kept here (`cat < .env`) and only here - the kill guard has
+ *  no use for them, so its call keeps the parser's default behaviour. */
+function bashSensitiveReadTarget(
+  command: string,
+  cwd: unknown,
+  codexHome: string | null | undefined,
+): string | null {
+  for (const cmd of collectCommands(command, true)) {
+    if (Object.hasOwn(COPY_VALUE_FLAGS, cmd.name)) {
+      for (const source of copyOperands(cmd).sources) {
+        if (isSensitiveFile(source.text, cwd, codexHome)) return source.text;
+      }
+      continue;
+    }
+    const grammar = READER_GRAMMAR[cmd.name];
+    if (!grammar) continue;
+    for (const path of readerPathOperands(cmd.args, grammar)) {
+      if (isSensitiveFile(path, cwd, codexHome)) return path;
+    }
+  }
+  return null;
+}
+
+// A recursive search rooted at the secret store or above it (the state root,
+// the home directory, /) reads the store. Accident protection, as for the
+// direct reads above: the search is refused unless it excludes secrets/.
+const SECRET_STORE_DIR = join(ISOMUX_DIR, "secrets");
+
+function searchReachesSecretStore(root: string, cwd: unknown): boolean {
+  const resolved = resolvePath(root, cwd);
+  return resolved !== null && isAtOrBelow(SECRET_STORE_DIR, resolved);
+}
+
+const GREP_FAMILY = new Set(["grep", "egrep", "fgrep"]);
+// Recursive with no flag.
+const RECURSIVE_SEARCHERS = new Set(["rgrep", "rg", "ag"]);
+
+function isRecursiveGrep(args: ShellWord[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.quoted) continue;
+    const tok = arg.text;
+    if (tok === "--") return false;
+    if (
+      tok === "--recursive" ||
+      tok === "--dereference-recursive" ||
+      tok === "--directories=recurse" ||
+      ((tok === "-d" || tok === "--directories") &&
+        args[i + 1]?.text === "recurse")
+    )
+      return true;
+    if (/^-[A-Za-z]+$/.test(tok) && /[rR]/.test(tok.slice(1))) {
+      // A cluster's value-taking letter ends it: `-e`, `-f`, `-m` and the
+      // context flags take the rest, so an `r` after one is not the flag.
+      const cut = tok.slice(1).search(/[efmABCdD]/);
+      const flags = cut === -1 ? tok.slice(1) : tok.slice(1, cut + 1);
+      if (/[rR]/.test(flags)) return true;
+    }
+  }
+  return false;
+}
+
+// True when the command names secrets/ in an exclusion: grep's
+// --exclude-dir, or an rg or ag glob or ignore that starts with "!".
+function excludesSecretStore(args: ShellWord[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i].text;
+    const next = args[i + 1]?.text ?? "";
+    const eq = tok.indexOf("=");
+    const name = tok.startsWith("--") && eq !== -1 ? tok.slice(0, eq) : tok;
+    const value = tok.startsWith("--") && eq !== -1 ? tok.slice(eq + 1) : next;
+    if (
+      (name === "--exclude-dir" || name === "--ignore-dir") &&
+      value.includes("secrets")
+    )
+      return true;
+    if (
+      (name === "-g" || name === "--glob" || name === "--iglob") &&
+      value.startsWith("!") &&
+      value.includes("secrets")
+    )
+      return true;
+    if (/^-g!/.test(tok) && tok.includes("secrets")) return true;
+  }
+  return false;
+}
+
+/** Each recursive search a bash line runs, with its roots. */
+function recursiveSearches(
+  command: string,
+): { args: ShellWord[]; roots: string[] }[] {
+  const searches: { args: ShellWord[]; roots: string[] }[] = [];
+  for (const cmd of collectCommands(command, true)) {
+    const grammar = READER_GRAMMAR[cmd.name];
+    if (!grammar) continue;
+    const recursive =
+      RECURSIVE_SEARCHERS.has(cmd.name) ||
+      (GREP_FAMILY.has(cmd.name) && isRecursiveGrep(cmd.args));
+    if (!recursive) continue;
+    const roots = readerPathOperands(cmd.args, grammar).filter(
+      (path) => !path.startsWith("!"),
+    );
+    searches.push({ args: cmd.args, roots: roots.length > 0 ? roots : ["."] });
+  }
+  return searches;
+}
+
+/** The root of the first recursive search that would read the secret store,
+ *  or null. */
+function bashStoreSearchRoot(command: string, cwd: unknown): string | null {
+  for (const { args, roots } of recursiveSearches(command)) {
+    if (excludesSecretStore(args)) continue;
+    for (const root of roots)
+      if (searchReachesSecretStore(root, cwd)) return root;
+  }
+  return null;
+}
+
+/** The root of the first recursive search under /proc or at /, or null. */
+function bashProcSearchRoot(command: string, cwd: unknown): string | null {
+  for (const { roots } of recursiveSearches(command))
+    for (const root of roots) if (searchReachesProc(root, cwd)) return root;
+  return null;
+}
+
+function denyStoreSearch(target: string, tool: string): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      `Reason: this search would read the office's secret store ` +
+      `(${SECRET_STORE_DIR}). Agents are not allowed to read it.\n\n` +
+      `${tool} target: ${target}\n\n` +
+      `Exclude the store and run it again: grep --exclude-dir=secrets, ` +
+      `rg -g '!secrets/**', or Grep with glob "!**/secrets/**".`,
+  );
+}
+
+// Another process's environment. All agents run as one OS user, so another
+// agent's /proc/<pid>/environ holds its office token and secret placeholders
+// (internal-docs/secrets-design.md, section 3). Accident protection like the
+// rules above: an interpreter or a script still reads it.
+//
+// "Own" is what the text names. The policy has no pid to walk a process tree
+// from: Claude's hook runs in the server, and OpenCode's in one server that all
+// agents of a profile share. So a literal pid counts as another process.
+const OWN_PROCESS = new Set(["self", "thread-self"]);
+const OWN_PID_VARIABLE =
+  /\$\{(?:\$|BASHPID|!)\}|\$(?:\$|!|BASHPID(?![A-Za-z0-9_]))/g;
+// Any other expansion stands for one unknown path segment.
+const OTHER_EXPANSION =
+  /\$\{[^}]*\}|\$\(\)|``|\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?!-])/g;
+const ENVIRON_REASON =
+  `Another process's environment can hold other agents' office tokens ` +
+  `and secrets. Read your own at /proc/self/environ.`;
+const PROC_SEARCH_REASON =
+  `A recursive search of / or /proc reads other processes' environments, ` +
+  `which can hold other agents' office tokens and secrets.`;
+
+/** The first `{a,b}` group of a word: its bounds and its alternatives. */
+function firstBraceGroup(
+  word: string,
+): { start: number; end: number; alternatives: string[] } | null {
+  for (let start = 0; start < word.length; start++) {
+    if (word[start] !== "{") continue;
+    let depth = 0;
+    const commas: number[] = [];
+    for (let j = start; j < word.length; j++) {
+      if (word[j] === "{") depth++;
+      else if (word[j] === "," && depth === 1) commas.push(j);
+      else if (word[j] === "}" && --depth === 0) {
+        if (commas.length === 0) break;
+        const cuts = [start, ...commas, j];
+        const alternatives = cuts
+          .slice(1)
+          .map((cut, k) => word.slice(cuts[k] + 1, cut));
+        return { start, end: j, alternatives };
+      }
+    }
+  }
+  return null;
+}
+
+/** The words a brace expansion yields, or null past a sanity limit. */
+function expandBraces(word: string): string[] | null {
+  const words: string[] = [];
+  const pending = [word];
+  while (pending.length > 0) {
+    const next = pending.pop()!;
+    const group = firstBraceGroup(next);
+    if (!group) words.push(next);
+    else
+      for (const alternative of group.alternatives)
+        pending.push(
+          next.slice(0, group.start) + alternative + next.slice(group.end + 1),
+        );
+    if (words.length + pending.length > 256) return null;
+  }
+  return words;
+}
+
+/** A shell glob segment (`*`, `?`, `[...]`) as an anchored regex. */
+function segmentPattern(segment: string): RegExp {
+  let source = "";
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i];
+    if (c === "*") source += ".*";
+    else if (c === "?") source += ".";
+    else if (c === "[" && segment.indexOf("]", i + 2) !== -1) {
+      const close = segment.indexOf("]", i + 2);
+      const body = segment.slice(i + 1, close).replace(/\\/g, "\\\\");
+      source += `[${body.replace(/^[!^]/, "^")}]`;
+      i = close;
+    } else source += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  try {
+    return new RegExp(`^${source}$`);
+  } catch {
+    return /^.*$/; // a malformed class: assume it can match anything
+  }
+}
+
+// The paths that name another process's environment, as a small automaton
+// over path segments: proc <pid> (environ | task <tid> environ), where
+// <pid>/root and <pid>/task/<tid>/root lead back to the start.
+type EnvironState =
+  | "start"
+  | "pid"
+  | "own"
+  | "other"
+  | "task"
+  | "tid"
+  | "ownTask"
+  | "ownTid"
+  | "found";
+// `on` is a literal segment name, or "own", "other" or "any" for the pid and
+// tid slots.
+type EnvironEdge = { to: EnvironState; on: string };
+const ENVIRON_EDGES: Record<EnvironState, EnvironEdge[]> = {
+  start: [{ to: "pid", on: "proc" }],
+  pid: [
+    { to: "own", on: "own" },
+    { to: "other", on: "other" },
+  ],
+  own: [
+    { to: "start", on: "root" },
+    { to: "ownTask", on: "task" },
+  ],
+  ownTask: [{ to: "ownTid", on: "any" }],
+  ownTid: [{ to: "start", on: "root" }],
+  other: [
+    { to: "found", on: "environ" },
+    { to: "start", on: "root" },
+    { to: "task", on: "task" },
+  ],
+  task: [{ to: "tid", on: "any" }],
+  tid: [
+    { to: "found", on: "environ" },
+    { to: "start", on: "root" },
+  ],
+  found: [],
+};
+
+function segmentTakes(segment: string, on: string): boolean {
+  if (on === "any") return true;
+  // Only an exact own name is surely own; a glob or a number can be another.
+  if (on === "other") return !OWN_PROCESS.has(segment);
+  const pattern = segmentPattern(segment);
+  if (on === "own") return [...OWN_PROCESS].some((name) => pattern.test(name));
+  return pattern.test(on);
+}
+
+function reachesForeignEnviron(segments: string[]): boolean {
+  let states = new Set<EnvironState>(["start"]);
+  for (const segment of segments) {
+    const next = new Set<EnvironState>();
+    if (segment.includes("**")) {
+      // Any number of segments, none included.
+      const queue = [...states];
+      for (const state of queue) {
+        next.add(state);
+        for (const edge of ENVIRON_EDGES[state])
+          if (!next.has(edge.to)) queue.push(edge.to);
+      }
+    } else {
+      for (const state of states)
+        for (const edge of ENVIRON_EDGES[state])
+          if (segmentTakes(segment, edge.on)) next.add(edge.to);
+    }
+    states = next;
+    if (states.size === 0) return false;
+  }
+  return states.has("found");
+}
+
+/** True when a word could name another process's environment file. */
+function namesForeignEnviron(word: string, cwd: unknown): boolean {
+  const text = word
+    .replace(OWN_PID_VARIABLE, "self")
+    .replace(OTHER_EXPANSION, "*");
+  const words = expandBraces(text) ?? [text.replace(/\{.*\}/s, "**")];
+  return words.some((candidate) => {
+    const path = resolvePath(candidate, cwd);
+    return (
+      path !== null && reachesForeignEnviron(path.split("/").filter(Boolean))
+    );
+  });
+}
+
+/** The first shell word that names another process's environment, or null.
+ *  Every word of every command counts, assignments and input redirections
+ *  included, and so do the part after a word's first `=` (`dd if=...`) and a
+ *  path attached to a short option (`grep -f/proc/1/environ`). */
+function bashForeignEnvironWord(command: string, cwd: unknown): string | null {
+  for (const line of commandLines(command))
+    for (const words of parseCommands(stripHeredocBodies(line), true))
+      for (const { text } of words) {
+        const parts = [text];
+        const eq = text.indexOf("=");
+        if (eq !== -1) parts.push(text.slice(eq + 1));
+        const slash = text.indexOf("/");
+        if (/^-[^-]/.test(text) && slash !== -1) parts.push(text.slice(slash));
+        if (parts.some((part) => namesForeignEnviron(part, cwd))) return text;
+      }
+  return null;
+}
+
+// ps prints environments with BSD `e` or BSD/macOS `-E`. Unix `-e` selects
+// every process and is fine. The values of these options are skipped, so
+// `ps axo etime` and `ps -C sleeper` are not read as `e`.
+const PS_UNIX_VALUE_LETTERS = new Set("CGgkOopqstUu");
+const PS_BSD_VALUE_LETTERS = new Set("kOopqtU");
+const PS_LONG_VALUE_OPTIONS = new Set([
+  "--cols",
+  "--columns",
+  "--format",
+  "--group",
+  "--Group",
+  "--lines",
+  "--pid",
+  "--ppid",
+  "--quick-pid",
+  "--rows",
+  "--sid",
+  "--sort",
+  "--tty",
+  "--user",
+  "--User",
+  "--width",
+]);
+
+function psPrintsEnvironment(args: ShellWord[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i].text;
+    if (tok.startsWith("--")) {
+      if (PS_LONG_VALUE_OPTIONS.has(tok)) i++;
+      continue;
+    }
+    const dashed = tok.startsWith("-");
+    const letters = dashed ? tok.slice(1) : tok;
+    if (!/^[A-Za-z]+$/.test(letters)) continue;
+    const valueLetters = dashed ? PS_UNIX_VALUE_LETTERS : PS_BSD_VALUE_LETTERS;
+    const cut = [...letters].findIndex((c) => valueLetters.has(c));
+    const flags = cut === -1 ? letters : letters.slice(0, cut + 1);
+    if (cut === letters.length - 1) i++;
+    if (flags.includes(dashed ? "E" : "e")) return true;
+  }
+  return false;
+}
+
+function bashPrintsEnvironments(command: string): boolean {
+  return collectCommands(command).some(
+    (cmd) => cmd.name === "ps" && psPrintsEnvironment(cmd.args),
+  );
+}
+
+// A recursive search under /proc reads every environ below it, and one at /
+// reaches /proc. grep -R follows /proc/self/root back to /, so /proc/self is
+// no exception, and an exclusion does not help.
+function searchReachesProc(root: string, cwd: unknown): boolean {
+  const resolved = resolvePath(root, cwd);
+  return (
+    resolved !== null && (resolved === "/" || isAtOrBelow(resolved, "/proc"))
+  );
+}
+
+function denyEnvironRead(target: string, tool: string): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      `Reason: ${ENVIRON_REASON}\n\n` +
+      `${tool} target: ${target}`,
+  );
+}
+
+function denyProcSearch(target: string, tool: string): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      `Reason: ${PROC_SEARCH_REASON}\n\n` +
+      `${tool} target: ${target}`,
+  );
+}
+
+// This is deliberately a text tripwire, not complete enforcement. It inspects
+// parsed command words so quoted prose, heredoc data, and ordinary arguments do
+// not trigger it. A renamed binary, a non-shell interpreter, a package runner
+// other than the direct npx/bunx forms below, or an indirect service start can
+// still bypass it.
+type TunnelMatch = { form: string };
+
+function cloudflaredTunnel(cmd: EffectiveCommand): TunnelMatch | null {
+  if (cmd.name !== "cloudflared") return null;
+  const tunnel = cmd.args.findIndex((arg) => arg.text === "tunnel");
+  if (tunnel === -1) return null;
+  const rest = cmd.args.slice(tunnel + 1).map((arg) => arg.text);
+  if (rest.some((arg) => arg === "--url" || arg.startsWith("--url=")))
+    return { form: "cloudflared tunnel --url" };
+  if (rest.includes("run")) return { form: "cloudflared tunnel run" };
+  return null;
+}
+
+function firstOperandIndex(
+  cmd: EffectiveCommand,
+  grammar: FlagGrammar,
+): number {
+  for (let i = 0; i < cmd.args.length; i++) {
+    const arg = cmd.args[i].text;
+    if (arg === "--") return i + 1;
+    if (!arg.startsWith("-") || arg === "-") return i;
+    if (classifyFlag(arg, grammar) === "value") i++;
+  }
+  return -1;
+}
+
+function ngrokTunnel(cmd: EffectiveCommand): TunnelMatch | null {
+  if (cmd.name !== "ngrok") return null;
+  const index = firstOperandIndex(cmd, NGROK_FLAGS);
+  const subcommand = cmd.args[index]?.text;
+  if (["http", "tcp", "tls", "start"].includes(subcommand ?? ""))
+    return { form: `ngrok ${subcommand}` };
+  if (
+    subcommand === "service" &&
+    ["start", "restart"].includes(cmd.args[index + 1]?.text ?? "")
+  )
+    return { form: `ngrok service ${cmd.args[index + 1].text}` };
+  return null;
+}
+
+function looksLikeRemoteForward(value: string | undefined): boolean {
+  const listen = value?.trim().split(/\s+/, 1)[0];
+  return listen !== undefined && (/^\d+$/.test(listen) || listen.includes(":"));
+}
+
+function sshRemoteForward(cmd: EffectiveCommand): TunnelMatch | null {
+  if (cmd.name !== "ssh") return null;
+  for (let i = 0; i < cmd.args.length; i++) {
+    const arg = cmd.args[i].text;
+    if (arg === "--") return null;
+    if (!arg.startsWith("-") || arg === "-") return null;
+
+    if (arg === "-o") {
+      const option = cmd.args[i + 1]?.text ?? "";
+      const spec = /^RemoteForward(?:=|\s+)(.+)$/i.exec(option)?.[1];
+      if (looksLikeRemoteForward(spec)) return { form: "ssh RemoteForward" };
+    } else {
+      const option = /^-oRemoteForward(?:=|\s+)(.+)$/i.exec(arg)?.[1];
+      if (looksLikeRemoteForward(option)) return { form: "ssh RemoteForward" };
+    }
+
+    const remote = /^-([A-Za-z0-9]*)R(.*)$/.exec(arg);
+    if (
+      remote &&
+      [...remote[1]].every((flag) => SSH_FLAGS.boolean.has(`-${flag}`))
+    ) {
+      const spec = remote[2] || cmd.args[i + 1]?.text;
+      if (looksLikeRemoteForward(spec))
+        return { form: "ssh -R remote forwarding" };
+    }
+
+    if (classifyFlag(arg, SSH_FLAGS) === "value") i++;
+  }
+  return null;
+}
+
+const TAILSCALE_READ_OR_CLOSE = new Set([
+  "status",
+  "reset",
+  "get-config",
+  "drain",
+]);
+
+function tailscaleTunnel(cmd: EffectiveCommand): TunnelMatch | null {
+  if (cmd.name !== "tailscale") return null;
+  const index = firstOperandIndex(cmd, TAILSCALE_FLAGS);
+  const kind = cmd.args[index]?.text;
+  if (kind !== "funnel" && kind !== "serve") return null;
+  const rest = cmd.args.slice(index + 1).map((arg) => arg.text);
+  if (rest.length === 0 || rest.includes("--help") || rest.includes("-h"))
+    return null;
+  if (TAILSCALE_READ_OR_CLOSE.has(rest[0]) || rest.at(-1) === "off")
+    return null;
+  return { form: `tailscale ${kind}` };
+}
+
+function directPackageRunnerCommand(
+  cmd: EffectiveCommand,
+): EffectiveCommand | null {
+  if (cmd.name !== "npx" && cmd.name !== "bunx") return null;
+  let i = 0;
+  while (["-y", "--yes", "--no-install"].includes(cmd.args[i]?.text ?? "")) i++;
+  const name = cmd.args[i]?.text;
+  if (name !== "cloudflared" && name !== "ngrok") return null;
+  return { name, args: cmd.args.slice(i + 1) };
+}
+
+/** The first recognized command form that opens an outbound tunnel. */
+function checkOutboundTunnel(command: string): TunnelMatch | null {
+  for (const parsed of collectCommands(command)) {
+    const cmd = directPackageRunnerCommand(parsed) ?? parsed;
+    const match =
+      cloudflaredTunnel(cmd) ??
+      ngrokTunnel(cmd) ??
+      sshRemoteForward(cmd) ??
+      tailscaleTunnel(cmd);
+    if (match) return match;
+  }
+  return null;
+}
+
+const SOCKET_CLIENTS = ["nc", "ncat", "netcat", "socat"];
+const SCRIPT_RUNNERS = ["bun", "bunx", "node", "npx", "tsx", "ts-node", "deno"];
+const PACKAGE_RUNNERS = ["bunx", "npx"];
+const ADMIN_CLI_SCRIPT = /(?:^|\/)admin-cli(?:\.[cm]?[jt]s)?$/;
+
+// curl options that take the next word as their value (curl 8.5.0
+// `--help all`). curl also accepts any unambiguous prefix of a long option.
+const CURL_VALUE_SHORT = new Set("EKCbcdDFPHmoxUQreXYytzTuAw");
+const CURL_VALUE_LONG = [
+  "--cert",
+  "--config",
+  "--continue-at",
+  "--cookie",
+  "--cookie-jar",
+  "--data",
+  "--data-ascii",
+  "--data-binary",
+  "--data-raw",
+  "--data-urlencode",
+  "--dump-header",
+  "--form",
+  "--form-string",
+  "--ftp-port",
+  "--header",
+  "--json",
+  "--max-time",
+  "--output",
+  "--output-dir",
+  "--proxy",
+  "--proxy-header",
+  "--proxy-user",
+  "--quote",
+  "--range",
+  "--referer",
+  "--request",
+  "--speed-limit",
+  "--speed-time",
+  "--stderr",
+  "--telnet-option",
+  "--time-cond",
+  "--trace",
+  "--trace-ascii",
+  "--upload-file",
+  "--url",
+  "--url-query",
+  "--user",
+  "--user-agent",
+  "--variable",
+  "--write-out",
+];
+// curl flags whose full name is a prefix of a value option above. curl
+// prefers the exact name, so `--head` is a flag and not `--header`.
+const CURL_FLAG_PREFIXES = ["--head"];
+const CURL_SOCKET_OPTIONS = ["--unix-socket", "--abstract-unix-socket"];
+
+/** True when `word` names exactly one of `options`, in full or as a prefix. */
+function namesOneOf(word: string, options: string[]): boolean {
+  if (options.includes(word)) return true;
+  return options.filter((o) => o.startsWith(word)).length === 1;
+}
+
+/**
+ * The socket paths a curl command may connect through. The word after a
+ * socket option is taken as a path but is still read as a word in its own
+ * right, so a socket option given as the value of an option this scan does
+ * not know cannot hide the real one after it.
+ */
+function curlSocketPaths(args: ShellWord[]): string[] {
+  const paths: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const text = args[i].text;
+    if (text === "--") break;
+    if (text.startsWith("--")) {
+      const [name, value] = text.split(/=(.*)/s);
+      if (name.length >= 4 && namesOneOf(name, CURL_SOCKET_OPTIONS)) {
+        if (value !== undefined) paths.push(value);
+        else if (i + 1 < args.length) paths.push(args[i + 1].text);
+      } else if (
+        text.length >= 3 &&
+        !CURL_FLAG_PREFIXES.includes(text) &&
+        namesOneOf(text, CURL_VALUE_LONG)
+      )
+        i++;
+    } else if (text.length > 1 && text.startsWith("-")) {
+      // A short bundle (`-sSo`): a value option takes the rest of the word,
+      // or the next word when it ends the bundle.
+      const value = [...text.slice(1)].findIndex((c) =>
+        CURL_VALUE_SHORT.has(c),
+      );
+      if (value === text.length - 2) i++;
+    }
+  }
+  return paths;
+}
+
+// Package-runner options of bunx and npx, by how many words they take.
+const PACKAGE_RUNNER_VALUE_OPTIONS = ["-p", "--package"];
+const PACKAGE_RUNNER_CALL_OPTIONS = ["-c", "--call"];
+const PACKAGE_RUNNER_FLAGS = [
+  "--bun",
+  "--no-install",
+  "--verbose",
+  "--silent",
+  "-y",
+  "--yes",
+  "--no",
+  "-q",
+  "--quiet",
+];
+
+/** `tsx@4` and `node_modules/.bin/tsx` both name `tsx`. */
+function packageName(spec: string): string {
+  const name = basename(spec);
+  const version = name.lastIndexOf("@");
+  return version > 0 ? name.slice(0, version) : name;
+}
+
+/** True when a script runner, given these words, may run admin-cli. */
+function runnerRunsAdminCli(name: string, args: ShellWord[]): boolean {
+  if (name === "bun" && args[0]?.text === "x")
+    return runnerRunsAdminCli("bunx", args.slice(1));
+  if (!PACKAGE_RUNNERS.includes(name))
+    return args.some(
+      (arg) => arg.text === "owner-login" || ADMIN_CLI_SCRIPT.test(arg.text),
+    );
+  return packageRunnerRunsAdminCli(args, 0, new Map());
+}
+
+/**
+ * A package runner runs the first word after its options. `bunx eslint
+ * server/admin-cli.ts` lints that file and does not run it; `npx tsx
+ * server/admin-cli.ts` runs it. An option this scan does not know may or may
+ * not take the next word, so both readings are judged and either one can
+ * refuse. `-c` runs its value as a command line.
+ */
+function packageRunnerRunsAdminCli(
+  args: ShellWord[],
+  start: number,
+  seen: Map<number, boolean>,
+): boolean {
+  const known = seen.get(start);
+  if (known !== undefined) return known;
+  let result = false;
+  let i = start;
+  for (; i < args.length && args[i].text.startsWith("-"); i++) {
+    const [name, value] = args[i].text.split(/=(.*)/s);
+    if (PACKAGE_RUNNER_CALL_OPTIONS.includes(name)) {
+      const call = value ?? args[++i]?.text ?? "";
+      if (usesAdminSocket(call)) result = true;
+    } else if (PACKAGE_RUNNER_VALUE_OPTIONS.includes(name)) {
+      if (value === undefined) i++;
+    } else if (!PACKAGE_RUNNER_FLAGS.includes(name) && value === undefined) {
+      if (packageRunnerRunsAdminCli(args, i + 2, seen)) result = true;
+    }
+  }
+  if (!result && i < args.length) {
+    const pkg = packageName(args[i].text);
+    result =
+      ADMIN_CLI_SCRIPT.test(pkg) ||
+      (SCRIPT_RUNNERS.includes(pkg) &&
+        runnerRunsAdminCli(pkg, args.slice(i + 1)));
+  }
+  seen.set(start, result);
+  return result;
+}
+
+/**
+ * The admin socket mints an owner sign-in link for anyone who can connect,
+ * and every agent runs as the server's OS user. Refuse the recognized ways to
+ * use it: a socket client pointed at admin.sock, or a script runner starting
+ * admin-cli or the `owner-login` subcommand. A mention is not a use: curl
+ * counts only its socket option, so a message body that names admin.sock
+ * passes, and a package run on admin-cli as a file (`bunx eslint`) passes.
+ */
+function usesAdminSocket(command: string): boolean {
+  return collectCommands(command).some((cmd) => {
+    if (cmd.name === "curl")
+      return curlSocketPaths(cmd.args).some((p) => p.includes("admin.sock"));
+    if (SOCKET_CLIENTS.includes(cmd.name))
+      return cmd.args.some((arg) => arg.text.includes("admin.sock"));
+    return (
+      SCRIPT_RUNNERS.includes(cmd.name) &&
+      runnerRunsAdminCli(cmd.name, cmd.args)
+    );
+  });
+}
+
+/** Suffixes that indicate a template/example file, not real secrets */
+const SAFE_SUFFIXES = [".example", ".template", ".sample", ".dist"];
+
+// The shell form an agent most often uses for the Codex login. Only this
+// variable is expanded: the other checks match names, not values.
+const CODEX_HOME_PREFIX = /^\$(?:CODEX_HOME|\{CODEX_HOME\})(?=\/|$)/;
+
+// The Codex login in the agent's own CODEX_HOME, whatever the directory is
+// called (backend-credential-paths.ts), also through a symlink.
+function isCodexLogin(
+  path: string,
+  cwd: unknown,
+  codexHome: string | null | undefined,
+): boolean {
+  const login = codexLoginFile(codexHome);
+  if (login === null) return false;
+  const expanded = path.replace(CODEX_HOME_PREFIX, () => codexHome!.trim());
+  const resolved = resolvePath(expanded, cwd);
+  if (resolved === null) return false;
+  return resolved === login || realOrNearest(resolved) === realOrNearest(login);
+}
+
+function isSensitiveFile(
+  filePath: string,
+  cwd: unknown,
+  codexHome: string | null | undefined,
+): boolean {
+  // A glob arrives here too (Grep's `glob: "*.pem"` selects the same files a
+  // path would). A trailing wildcard is not part of any real name, so drop it
+  // and match what is left: `.env*` is a request for `.env`. This is still
+  // name matching and not glob analysis - a brace or character-class pattern
+  // can name a sensitive file without looking like one.
+  const name = basename(filePath).replace(/\*+$/, "");
+  const path = filePath.replace(/\*+$/, "");
+  // Checked before SAFE_SUFFIXES: a backend login is never a template, and the
+  // suffix check returns early, so anything it matched could never be reached.
+  if (isBackendCredentialPath(path)) return true;
+  if (isCodexLogin(path, cwd, codexHome)) return true;
+  // The secret store and the managed variable files. Accident protection, not
+  // a boundary: see credential-store-paths.ts.
+  const resolved = resolvePath(path, cwd);
+  if (resolved !== null && isCredentialStorePath(resolved)) return true;
+  if (SAFE_SUFFIXES.some((s) => name.endsWith(s))) return false;
+  if (SENSITIVE_EXACT.has(name)) return true;
+  // id_* and id_e* select a private key too. Only when a * was stripped: a
+  // file named id_e is not a key. Still name matching, so id*, i* and * pass,
+  // the same limit as ~/.ssh/*.
+  if (
+    name !== basename(filePath) &&
+    name.startsWith("id_") &&
+    SSH_KEY_STEMS.some((stem) => stem.startsWith(name))
+  )
+    return true;
+  return SENSITIVE_PATTERNS.some((p) => p.test(name));
+}
+
+function denySecretRead(target: string, tool: string): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      `Reason: "${basename(target)}" may contain secrets. Agents are not allowed ` +
+      `to read sensitive files (.env, private keys, credentials, etc.).\n\n` +
+      `${tool} target: ${target}\n\n` +
+      `If you need a value from this file, ask the member to provide it.`,
+  );
+}
+
+// Every agent backend on the box runs under a generic command line (`bun`,
+// `node`, `claude`). A pattern aimed at one project's dev server therefore
+// matches the office and every other agent too - that is not hypothetical, it
+// is how the office has been taken down, by a `pkill -f "server/index.ts"`
+// meant for an unrelated project.
+//
+// This rule is deliberately pattern-independent: it denies name-matching kills
+// whatever they are searching for, so it protects offices booted under the old
+// `server/index.ts` command line and the current `server/isomux-office.ts` one
+// alike, with no list to keep in sync. Kills that name a PID or a port are left
+// alone; only the name-matching forms are blocked.
+/** Commands that select their victims by name/pattern rather than by PID */
+const PATTERN_KILL_COMMANDS = ["pkill", "killall", "killall5"];
+
+/** Commands that turn a name into PIDs, laundering a pattern kill */
+const NAME_LOOKUP_COMMANDS = ["pgrep", "pidof"];
+
+/** Wrappers and shell keywords that stand in front of the command that runs */
+const COMMAND_WRAPPERS = [
+  "sudo",
+  "doas",
+  "env",
+  "xargs",
+  "time",
+  "nohup",
+  "builtin",
+  "command",
+  "exec",
+  // shell keywords that occupy command position inside loops and conditionals
+  "if",
+  "while",
+  "until",
+  "do",
+  "then",
+  "else",
+  "elif",
+  "{",
+  "}",
+  "!",
+];
+
+/** Interpreters whose `-c` argument is a command line, not an ordinary string */
+const SHELL_COMMANDS = ["bash", "sh", "zsh", "dash", "ksh"];
+
+/**
+ * Per-wrapper flag grammar: which flags consume the next token, and which stand
+ * alone. Both halves matter, and for opposite reasons.
+ *
+ * `value` stops `sudo -u nil pkill …` from reading `nil` as the command.
+ * `boolean` stops the ambiguity fallback in commandCandidates() from firing on
+ * an ordinary flag - without it, `xargs -r grep -l killall` would go on to read
+ * `killall` as a second candidate and deny a plain search.
+ *
+ * Keyed by wrapper because the same letter differs between them: `-r` takes a
+ * value for sudo (role) but stands alone for xargs (no-run-if-empty).
+ *
+ * A flag in neither set is UNKNOWN, which is what the conservative fallback is
+ * for - better an extra candidate than a missed kill.
+ */
+type FlagGrammar = { value: Set<string>; boolean: Set<string> };
+
+const WRAPPER_FLAGS: Record<string, FlagGrammar> = {
+  sudo: {
+    value: new Set([
+      "-u",
+      "--user",
+      "-g",
+      "--group",
+      "-U",
+      "-p",
+      "--prompt",
+      "-C",
+      "-h",
+      "--host",
+      "-r",
+      "--role",
+      "-t",
+      "--type",
+      "-D",
+      "--chdir",
+      "-R",
+      "--chroot",
+      "-T",
+      "--command-timeout",
+      "-c",
+      "--class",
+    ]),
+    boolean: new Set([
+      "-n",
+      "--non-interactive",
+      "-k",
+      "--reset-timestamp",
+      "-K",
+      "--remove-timestamp",
+      "-b",
+      "--background",
+      "-E",
+      "--preserve-env",
+      "-H",
+      "--set-home",
+      "-i",
+      "--login",
+      "-l",
+      "--list",
+      "-P",
+      "--preserve-groups",
+      "-S",
+      "--stdin",
+      "-s",
+      "--shell",
+      "-v",
+      "--validate",
+      "-A",
+      "--askpass",
+      "-e",
+      "--edit",
+    ]),
+  },
+  doas: {
+    value: new Set(["-u", "-C"]),
+    boolean: new Set(["-n", "-s", "-L"]),
+  },
+  env: {
+    value: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+    boolean: new Set(["-i", "--ignore-environment", "-0", "--null", "-v"]),
+  },
+  time: {
+    value: new Set(["-o", "--output", "-f", "--format"]),
+    boolean: new Set([
+      "-v",
+      "--verbose",
+      "-p",
+      "--portability",
+      "-a",
+      "--append",
+      "-q",
+      "--quiet",
+    ]),
+  },
+  xargs: {
+    value: new Set([
+      "-I",
+      "--replace",
+      "-n",
+      "--max-args",
+      "-P",
+      "--max-procs",
+      "-d",
+      "--delimiter",
+      "-a",
+      "--arg-file",
+      "-s",
+      "--max-chars",
+      "-L",
+      "--max-lines",
+    ]),
+    // `-i` and `-e` take an OPTIONAL argument, which GNU xargs only accepts
+    // attached (`-i{}`), so on their own they consume nothing.
+    boolean: new Set([
+      "-r",
+      "--no-run-if-empty",
+      "-0",
+      "--null",
+      "-t",
+      "--verbose",
+      "-p",
+      "--interactive",
+      "-x",
+      "--exit",
+      "-i",
+      "-e",
+      "--eof",
+    ]),
+  },
+  command: { value: new Set(), boolean: new Set(["-p", "-v", "-V"]) },
+  exec: { value: new Set(["-a"]), boolean: new Set(["-c", "-l"]) },
+  nohup: { value: new Set(), boolean: new Set() },
+};
+
+// These grammars delimit each binary's own options from its first operand.
+// They are local to the tunnel guard and do not make the binaries wrappers for
+// the process-kill parser.
+const NGROK_FLAGS: FlagGrammar = {
+  value: new Set(["--config", "--log", "--log-format", "--log-level"]),
+  boolean: new Set(["--help", "--version"]),
+};
+
+const TAILSCALE_FLAGS: FlagGrammar = {
+  value: new Set(["--socket", "--timeout"]),
+  boolean: new Set(),
+};
+
+const SSH_FLAGS: FlagGrammar = {
+  value: new Set([
+    "-B",
+    "-b",
+    "-c",
+    "-D",
+    "-E",
+    "-e",
+    "-F",
+    "-I",
+    "-i",
+    "-J",
+    "-L",
+    "-l",
+    "-m",
+    "-O",
+    "-o",
+    "-P",
+    "-p",
+    "-Q",
+    "-R",
+    "-S",
+    "-W",
+    "-w",
+  ]),
+  boolean: new Set([
+    "-4",
+    "-6",
+    "-A",
+    "-a",
+    "-C",
+    "-f",
+    "-G",
+    "-g",
+    "-K",
+    "-k",
+    "-M",
+    "-N",
+    "-n",
+    "-q",
+    "-s",
+    "-T",
+    "-t",
+    "-V",
+    "-v",
+    "-X",
+    "-x",
+    "-Y",
+    "-y",
+  ]),
+};
+
+// Shells: `-c`'s value is the payload. shellPayloads() reads it separately, so
+// classifying it here just keeps the payload out of command position.
+const SHELL_FLAGS: FlagGrammar = {
+  value: new Set(["-c", "-o", "--rcfile", "--init-file"]),
+  boolean: new Set([
+    "-l",
+    "--login",
+    "-i",
+    "-s",
+    "-e",
+    "-x",
+    "-u",
+    "-v",
+    "-n",
+    "--norc",
+    "--noprofile",
+    "--posix",
+  ]),
+};
+
+/** Does this flag take the next token, stand alone, or is it unrecognized? */
+function classifyFlag(
+  flag: string,
+  grammar: FlagGrammar | undefined,
+): "value" | "boolean" | "unknown" {
+  if (!grammar) return "unknown";
+  if (grammar.value.has(flag)) return "value";
+  if (grammar.boolean.has(flag)) return "boolean";
+  // `--user=nil` carries its own value.
+  if (flag.startsWith("--")) return flag.includes("=") ? "boolean" : "unknown";
+  // A short cluster (`-rt`, `-lc`) is every letter at once. Only the last
+  // letter can take a value; anything unrecognized makes the whole thing so.
+  const letters = flag.slice(1);
+  if (!/^[A-Za-z0-9]+$/.test(letters)) return "unknown";
+  for (let i = 0; i < letters.length; i++) {
+    const single = `-${letters[i]}`;
+    if (grammar.boolean.has(single)) continue;
+    if (grammar.value.has(single))
+      return i === letters.length - 1 ? "value" : "unknown";
+    return "unknown";
+  }
+  return "boolean";
+}
+
+const PATTERN_KILL_REASON =
+  "Killing processes by name pattern also hits processes you don't own. " +
+  "Target what you started instead: by port or PID.";
+
+/** One shell word, plus whether any of it arrived inside quotes.
+ *
+ *  `redirect` marks the target of an input redirection (`< file`), which is a
+ *  file the command READS but never a positional operand. Only produced when a
+ *  caller opts in (see parseCommands' `keepInputTargets`); the process-kill
+ *  guard has no use for it and keeps the default. */
+type ShellWord = {
+  text: string;
+  quoted: boolean;
+  redirect?: "input" | "output";
+  dynamic?: boolean;
+  /** The word as written, with its quotes and substitution bodies. */
+  raw?: string;
+};
+
+/** Optional control-flow view; other policy checks keep their flat command list. */
+type ShellSyntax =
+  { words: ShellWord[]; substitutions: ShellSyntax[][] } | { operator: string };
+
+/** A resolved command: the program being run, and the words after it. */
+type EffectiveCommand = { name: string; args: ShellWord[] };
+
+/**
+ * Results shared by the checks of one checkBashSafety call. Each check parses
+ * and resolves the line itself, so without this one call parses it about 25
+ * times. The memoized functions read only their string and flags: a function
+ * that starts to read another input (cwd, shell, home, env) adds it to the
+ * key or leaves the memo. Callers must not change a cached result.
+ */
+type EvaluationMemo = {
+  /** Indexed by keepInputTargets + 2 * keepOutputTargets. */
+  parses: Map<string, ShellWord[][]>[];
+  lines: Map<string, string[]>;
+  /** Indexed by keepInputTargets. */
+  commands: Map<string, EffectiveCommand[]>[];
+};
+let memo: EvaluationMemo | null = null;
+
+function memoized<T>(map: Map<string, T>, key: string, compute: () => T): T {
+  let value = map.get(key);
+  if (value === undefined) {
+    value = compute();
+    map.set(key, value);
+  }
+  return value;
+}
+
+/** Index of the `)` matching the `(` at `open`, or the end of the string. */
+function matchParen(cmd: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < cmd.length; i++) {
+    if (cmd[i] === "(") depth++;
+    else if (cmd[i] === ")" && --depth === 0) return i;
+  }
+  return cmd.length;
+}
+
+const ANSI_C_ESCAPES: Record<string, string> = {
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  E: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+  "'": "'",
+  '"': '"',
+  "?": "?",
+};
+
+/**
+ * The body of a `$'…'` word that starts at `start`, and the index of its
+ * closing quote. Decodes the escapes in ANSI_C_ESCAPES, `\xHH`, `\NNN`
+ * (octal), `\uHHHH`, `\UHHHHHHHH` and `\cX`. Any other escape keeps its
+ * backslash, as bash does. A decoded NUL ends the value, as it does in bash;
+ * the rest of the span up to the closing quote is still consumed.
+ */
+function decodeAnsiC(
+  cmd: string,
+  start: number,
+): { text: string; end: number } {
+  let text = "";
+  let ended = false;
+  let i = start;
+  while (i < cmd.length && cmd[i] !== "'") {
+    let ch: string;
+    const next = cmd[i + 1];
+    if (cmd[i] !== "\\" || next === undefined) {
+      ch = cmd[i++];
+    } else {
+      const numeric =
+        next === "x"
+          ? /^[0-9a-fA-F]{1,2}/.exec(cmd.slice(i + 2))
+          : next === "u"
+            ? /^[0-9a-fA-F]{1,4}/.exec(cmd.slice(i + 2))
+            : next === "U"
+              ? /^[0-9a-fA-F]{1,8}/.exec(cmd.slice(i + 2))
+              : null;
+      if (numeric) {
+        const code = parseInt(numeric[0], 16);
+        ch = code <= 0x10ffff ? String.fromCodePoint(code) : "�";
+        i += 2 + numeric[0].length;
+      } else if (/[0-7]/.test(next)) {
+        const octal = /^[0-7]{1,3}/.exec(cmd.slice(i + 1))![0];
+        ch = String.fromCharCode(parseInt(octal, 8) & 0xff);
+        i += 1 + octal.length;
+      } else if (next === "c" && i + 2 < cmd.length && cmd[i + 2] !== "'") {
+        // `\cX` is control-X; `\c\\` spells the backslash with two.
+        const target = cmd[i + 2];
+        ch =
+          target === "?"
+            ? "\x7f"
+            : String.fromCharCode(target.toUpperCase().charCodeAt(0) & 0x1f);
+        i += target === "\\" && cmd[i + 3] === "\\" ? 4 : 3;
+      } else if (next in ANSI_C_ESCAPES) {
+        ch = ANSI_C_ESCAPES[next];
+        i += 2;
+      } else {
+        ch = cmd.slice(i, i + 2);
+        i += 2;
+      }
+    }
+    if (ch === "\0") ended = true;
+    if (!ended) text += ch;
+  }
+  return { text, end: i };
+}
+
+/**
+ * Parse a command line into the words of each command it runs, honoring quotes.
+ *
+ * Quoting is the whole point: a separator inside quotes is DATA, so
+ * `echo "prose; pkill -f bun"` must stay one `echo` with one argument, while
+ * `bash -c 'pkill -f bun'` really does execute pkill. Deleting quote characters
+ * globally cannot tell those apart, so instead quoted spans are consumed into a
+ * single word and only `bash -c`-style payloads are re-parsed (by the caller,
+ * which knows it is looking at an interpreter).
+ *
+ * Command substitutions are parsed as commands in their own right - they run.
+ * Inside single quotes they don't, which falls out of consuming those spans
+ * whole. The substitution leaves a `$()` placeholder in the surrounding word so
+ * it still reads as "not a literal PID".
+ */
+function parseCommands(
+  cmd: string,
+  keepInputTargets = false,
+  keepOutputTargets = false,
+  syntax?: ShellSyntax[],
+): ShellWord[][] {
+  // A syntax call fills the caller's array, so it always parses.
+  if (!memo || syntax)
+    return parseUncached(cmd, keepInputTargets, keepOutputTargets, syntax);
+  return memoized(
+    memo.parses[Number(keepInputTargets) + 2 * Number(keepOutputTargets)],
+    cmd,
+    () => parseUncached(cmd, keepInputTargets, keepOutputTargets),
+  );
+}
+
+function parseUncached(
+  cmd: string,
+  keepInputTargets: boolean,
+  keepOutputTargets: boolean,
+  syntax?: ShellSyntax[],
+): ShellWord[][] {
+  const commands: ShellWord[][] = [];
+  let words: ShellWord[] = [];
+  let cur = "";
+  let curQuoted = false;
+  let curDynamic = false;
+  let substitutions: ShellSyntax[][] = [];
+  let dropWord = false; // set after a redirection operator: its target is noise
+  let keepAsRedirect: false | "input" | "output" = false;
+  let wordStart = -1;
+  let i = 0;
+  const mark = () => {
+    if (wordStart < 0) wordStart = i;
+  };
+
+  const endWord = () => {
+    const raw = wordStart < 0 ? cur : cmd.slice(wordStart, i);
+    wordStart = -1;
+    // An explicit empty word (`''`, `""`) is still an argument: `git -C ''`
+    // gives -C its value rather than the next word.
+    if (!cur && !curQuoted) return;
+    if (!dropWord)
+      words.push({ text: cur, quoted: curQuoted, dynamic: curDynamic, raw });
+    else if (keepAsRedirect)
+      words.push({
+        text: cur,
+        quoted: curQuoted,
+        dynamic: curDynamic,
+        redirect: keepAsRedirect,
+        raw,
+      });
+    dropWord = false;
+    keepAsRedirect = false;
+    cur = "";
+    curQuoted = false;
+    curDynamic = false;
+  };
+  const endCommand = () => {
+    endWord();
+    if (words.length) commands.push(words);
+    if (words.length || substitutions.length)
+      syntax?.push({ words, substitutions });
+    words = [];
+    substitutions = [];
+  };
+
+  while (i < cmd.length) {
+    const ch = cmd[i];
+    if (!" \t;|&\n()<>".includes(ch) && !(syntax && ch === "#" && !cur)) mark();
+
+    if (ch === "$" && cmd[i + 1] === "(") {
+      const end = matchParen(cmd, i + 1);
+      const nested: ShellSyntax[] = [];
+      commands.push(
+        ...parseCommands(
+          cmd.slice(i + 2, end),
+          keepInputTargets,
+          keepOutputTargets,
+          syntax ? nested : undefined,
+        ),
+      );
+      if (syntax) substitutions.push(nested);
+      curDynamic = true;
+      cur += "$()";
+      i = end + 1;
+      continue;
+    }
+    if (ch === "`") {
+      const end = cmd.indexOf("`", i + 1);
+      const stop = end === -1 ? cmd.length : end;
+      const nested: ShellSyntax[] = [];
+      commands.push(
+        ...parseCommands(
+          cmd.slice(i + 1, stop),
+          keepInputTargets,
+          keepOutputTargets,
+          syntax ? nested : undefined,
+        ),
+      );
+      if (syntax) substitutions.push(nested);
+      curDynamic = true;
+      cur += "``";
+      i = stop + 1;
+      continue;
+    }
+    if (ch === "$" && cmd[i + 1] === "'") {
+      // ANSI-C quoting: `$'--hard'` is the word `--hard`. Nothing inside runs.
+      const { text, end } = decodeAnsiC(cmd, i + 2);
+      cur += text;
+      curQuoted = true;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'") {
+      // Single quotes are literal all the way to the closing quote.
+      const end = cmd.indexOf("'", i + 1);
+      const stop = end === -1 ? cmd.length : end;
+      cur += cmd.slice(i + 1, stop);
+      curQuoted = true;
+      i = stop + 1;
+      continue;
+    }
+    if (ch === '"') {
+      // Double quotes keep substitutions live, so walk them rather than slice.
+      curQuoted = true;
+      i++;
+      while (i < cmd.length && cmd[i] !== '"') {
+        if (cmd[i] === "\\") {
+          if (i + 1 < cmd.length) cur += cmd[i + 1];
+          i += 2;
+          continue;
+        }
+        if (cmd[i] === "$" && cmd[i + 1] === "(") {
+          const end = matchParen(cmd, i + 1);
+          const nested: ShellSyntax[] = [];
+          commands.push(
+            ...parseCommands(
+              cmd.slice(i + 2, end),
+              keepInputTargets,
+              keepOutputTargets,
+              syntax ? nested : undefined,
+            ),
+          );
+          if (syntax) substitutions.push(nested);
+          curDynamic = true;
+          cur += "$()";
+          i = end + 1;
+          continue;
+        }
+        if (cmd[i] === "`") {
+          const end = cmd.indexOf("`", i + 1);
+          const stop = end === -1 ? cmd.length : end;
+          const nested: ShellSyntax[] = [];
+          commands.push(
+            ...parseCommands(
+              cmd.slice(i + 1, stop),
+              keepInputTargets,
+              keepOutputTargets,
+              syntax ? nested : undefined,
+            ),
+          );
+          if (syntax) substitutions.push(nested);
+          curDynamic = true;
+          cur += "``";
+          i = stop + 1;
+          continue;
+        }
+        if (cmd[i] === "$") curDynamic = true;
+        cur += cmd[i];
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "\\") {
+      // An escape only protects the next character; `p\kill` runs pkill.
+      if (i + 1 < cmd.length && cmd[i + 1] !== "\n") cur += cmd[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      // Skip the operator (`>`, `>>`, `2>&1`, `&>`) and drop its target.
+      // A lone `<` is the exception a reader check cares about: its target is a
+      // file being read. `<<` / `<<<` are heredoc and here-string, whose bodies
+      // are DATA (`cat <<< '.env'` reads no file), and `<&3` names a descriptor.
+      // An unquoted number written against the operator (`2>`, `3<`) is the
+      // descriptor too, not an operand: `cp a b 2>/dev/null` copies to `b`.
+      if (/^\d+$/.test(cur) && !curQuoted && !dropWord) cur = "";
+      endWord();
+      // Consume the whole run of the operator character first, so `<<<` is one
+      // here-string operator rather than three input redirections.
+      let run = 0;
+      while (i < cmd.length && cmd[i] === ch) {
+        run++;
+        i++;
+      }
+      let toDescriptor = false;
+      while (i < cmd.length && (cmd[i] === ">" || cmd[i] === "&")) {
+        toDescriptor = true;
+        i++;
+      }
+      dropWord = true;
+      keepAsRedirect =
+        keepInputTargets && ch === "<" && run === 1 && !toDescriptor
+          ? "input"
+          : keepOutputTargets && ch === ">" && !toDescriptor
+            ? "output"
+            : false;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") {
+      // &> and &>> redirect both descriptors; their ampersand is not a job.
+      if (ch === "&" && cmd[i + 1] === ">") {
+        i++;
+        continue;
+      }
+      endCommand();
+      const paired = (ch === "&" || ch === "|") && cmd[i + 1] === ch;
+      const pipeBoth = ch === "|" && cmd[i + 1] === "&";
+      syntax?.push({ operator: pipeBoth ? "|&" : paired ? ch + ch : ch });
+      i += paired || pipeBoth ? 2 : 1;
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
+      endCommand();
+      syntax?.push({ operator: ch });
+      i++;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      endWord();
+      i++;
+      continue;
+    }
+    if (syntax && ch === "#" && !cur) {
+      while (i < cmd.length && cmd[i] !== "\n") i++;
+      continue;
+    }
+    if ("$*?[]{}".includes(ch)) curDynamic = true;
+    cur += ch;
+    i++;
+  }
+  endCommand();
+  return commands;
+}
+
+/**
+ * The commands a word list may actually run, looking past flags and wrappers.
+ *
+ * Usually one. A second is reported when the first candidate followed a flag
+ * this table doesn't know: `sudo -D /tmp pkill …` would otherwise resolve to
+ * `tmp`, because `-D` silently ate its own value. Rather than chase every
+ * option of every wrapper, an unrecognized flag makes the scan keep looking -
+ * so a missing table entry costs an extra candidate instead of a bypass. That
+ * only happens behind a wrapper and only right after an unknown flag, so an
+ * ordinary command's arguments are never mistaken for commands: `xargs grep -l
+ * killall` still resolves to `grep` alone.
+ */
+function commandCandidates(words: ShellWord[]): EffectiveCommand[] {
+  const found: EffectiveCommand[] = [];
+  let grammar: FlagGrammar | undefined;
+  let inWrapper = false;
+  let afterUnknownFlag = false;
+  for (let i = 0; i < words.length; i++) {
+    const raw = words[i].text;
+    if (raw === "--") {
+      afterUnknownFlag = false;
+      continue;
+    }
+    if (raw.startsWith("-") && raw !== "-") {
+      const kind = classifyFlag(raw, grammar);
+      if (kind === "value") i++; // its value is not the command
+      afterUnknownFlag = kind === "unknown";
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) continue; // VAR=value prefix
+    const name = raw.replace(/^.*\//, "");
+    if (!name) continue; // a bare directory prefix, e.g. `/usr/bin/ pkill`
+    const command = { name, args: words.slice(i + 1) };
+    if (COMMAND_WRAPPERS.includes(name) || SHELL_COMMANDS.includes(name)) {
+      // A shell is reported as well as walked past: shellPayloads() reads its
+      // `-c` argument, while anything after it still needs scanning.
+      if (SHELL_COMMANDS.includes(name)) found.push(command);
+      inWrapper = true;
+      grammar = SHELL_COMMANDS.includes(name)
+        ? SHELL_FLAGS
+        : WRAPPER_FLAGS[name];
+      afterUnknownFlag = false;
+      continue;
+    }
+    found.push(command);
+    if (!(inWrapper && afterUnknownFlag)) break;
+    afterUnknownFlag = false;
+  }
+  return found;
+}
+
+/** A short-option cluster carrying `c`, e.g. `-c`, `-lc`, `-ec`. */
+const SHELL_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+
+/**
+ * The command lines an interpreter invocation runs: `bash -c '<payload>'`
+ * executes its argument, so that one quoted word is structure rather than data.
+ * Shells accept clustered flags (`bash -lc '…'`), so match the cluster, not a
+ * literal `-c`. A `--` ends option parsing. `eval` runs its arguments,
+ * joined by spaces, as one command line.
+ */
+function shellPayloads(cmd: EffectiveCommand): string[] {
+  if (cmd.name === "eval")
+    return [
+      cmd.args
+        .filter((arg) => !arg.redirect)
+        .map((arg) => arg.text)
+        .join(" "),
+    ];
+  if (!SHELL_COMMANDS.includes(cmd.name)) return [];
+  const payloads: string[] = [];
+  for (let i = 0; i < cmd.args.length; i++) {
+    const arg = cmd.args[i].text;
+    if (arg === "--") break;
+    if (!SHELL_COMMAND_FLAG.test(arg)) continue;
+    const payload = cmd.args[i + 1];
+    if (payload) payloads.push(payload.text);
+  }
+  return payloads;
+}
+
+const FIND_EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+const FIND_FILE_ACTIONS = new Set(["-fprint", "-fprint0", "-fls", "-fprintf"]);
+const FIND_EXPRESSION_START = new Set(["(", "!", ","]);
+// The find runs one shell line may expand to, across nested finds and bash -c
+// payloads, and the text of their words: every check parses each run again.
+// Each start path adds runs and each nesting level multiplies them, so past
+// either cap the lists are not followed and the line is refused.
+const FIND_RUN_CAP = 256;
+const FIND_TEXT_CAP = 32 * 1024;
+type FindBudget = { left: number; text: number };
+const findBudget = (): FindBudget => ({
+  left: FIND_RUN_CAP,
+  text: FIND_TEXT_CAP,
+});
+
+/**
+ * What a find invocation names: its start paths (`.` when it names none), the
+ * command lists its -exec family runs, whether it has -delete, and the files
+ * the -fprint family creates or truncates. A list ends at `;`, or at `+`
+ * right after `{}`; with no end it runs to the last word.
+ */
+function findExpression(args: ShellWord[]): {
+  starts: ShellWord[];
+  lists: { words: ShellWord[]; inDirectory: boolean }[];
+  deletes: boolean;
+  files: ShellWord[];
+} {
+  const words = args.filter((word) => !word.redirect);
+  let i = 0;
+  while (i < words.length) {
+    const text = words[i].text;
+    if (["-H", "-L", "-P"].includes(text) || /^-O\d*$/.test(text)) i++;
+    else if (text === "-D") i += 2;
+    else break;
+  }
+  const starts: ShellWord[] = [];
+  for (; i < words.length; i++) {
+    const text = words[i].text;
+    if (text.startsWith("-") || FIND_EXPRESSION_START.has(text)) break;
+    starts.push(words[i]);
+  }
+  if (starts.length === 0) starts.push({ text: ".", quoted: false });
+  const lists: { words: ShellWord[]; inDirectory: boolean }[] = [];
+  const files: ShellWord[] = [];
+  let deletes = false;
+  for (; i < words.length; i++) {
+    const text = words[i].text;
+    if (text === "-delete") deletes = true;
+    else if (FIND_FILE_ACTIONS.has(text)) {
+      if (words[i + 1]) files.push(words[i + 1]);
+      i += text === "-fprintf" ? 2 : 1;
+    } else if (FIND_EXEC_ACTIONS.has(text)) {
+      const list: ShellWord[] = [];
+      for (i++; i < words.length; i++) {
+        const word = words[i].text;
+        if (word === ";" || (word === "+" && list.at(-1)?.text === "{}")) break;
+        list.push(words[i]);
+      }
+      lists.push({ words: list, inDirectory: text.endsWith("dir") });
+    }
+  }
+  return { starts, lists, deletes, files };
+}
+
+type FindRun = { words: ShellWord[]; directory: ShellWord | null };
+
+/**
+ * The commands a find runs through its -exec family, each once per start path
+ * S with `{}` as S and once as `S/{}`, a path below S: either can be the one a
+ * write or read lands on. A -execdir list runs in the directory of each path;
+ * `directory` names S then. A list with neither runs once. The runs come out
+ * of the line's budget, counted before any is built: past it, null.
+ */
+function takeFindRuns(
+  command: EffectiveCommand,
+  budget: FindBudget,
+): FindRun[] | null {
+  if (budget.left < 0) return null;
+  if (command.name !== "find") return [];
+  const { starts, lists } = findExpression(command.args);
+  const plans = lists.map((list) => {
+    const placeholders = list.words.reduce(
+      (count, word) => count + word.text.split("{}").length - 1,
+      0,
+    );
+    return {
+      list,
+      placeholders,
+      text: list.words.reduce((length, word) => length + word.text.length, 0),
+      starts: placeholders || list.inDirectory ? starts : starts.slice(0, 1),
+      belows: placeholders ? ["", "/{}"] : [""],
+    };
+  });
+  for (const plan of plans)
+    for (const start of plan.starts)
+      for (const below of plan.belows) {
+        budget.left--;
+        budget.text -=
+          plan.text +
+          plan.placeholders * (start.text.length + below.length - 2);
+        if (budget.left < 0 || budget.text < 0) {
+          budget.left = -1;
+          return null;
+        }
+      }
+  return plans.flatMap(({ list, starts, belows }) =>
+    starts.flatMap((start) =>
+      belows.map((below) => ({
+        words: list.words.map((word) =>
+          word.text.includes("{}")
+            ? {
+                ...word,
+                text: word.text.replaceAll("{}", start.text + below),
+                raw: (word.raw ?? word.text).replaceAll(
+                  "{}",
+                  (start.raw ?? start.text) + below,
+                ),
+                // The parser marks the braces of {} as an expansion.
+                dynamic: Boolean(
+                  start.dynamic ||
+                  (word.dynamic &&
+                    /[$*?[\]{}`]/.test(word.text.replaceAll("{}", ""))),
+                ),
+              }
+            : word,
+        ),
+        directory: list.inDirectory ? start : null,
+      })),
+    ),
+  );
+}
+
+/** The command, followed by every command its find lists run. */
+function withFindRuns(
+  command: EffectiveCommand,
+  budget: FindBudget,
+): EffectiveCommand[] {
+  return [
+    command,
+    ...(takeFindRuns(command, budget) ?? []).flatMap((run) =>
+      commandCandidates(run.words).flatMap((nested) =>
+        withFindRuns(nested, budget),
+      ),
+    ),
+  ];
+}
+
+/** True when the line's find runs pass FIND_RUN_CAP or FIND_TEXT_CAP. */
+function findRunsPastCap(command: string): boolean {
+  const budget = findBudget();
+  collectCommands(command, false, budget);
+  return budget.left < 0;
+}
+
+/** A literal PID, a `%1` job spec, or `$$`/`$!` - a target already in hand. */
+const LITERAL_PID = /^(?:\d+|%\d*|\$\$|\$!)$/;
+
+/**
+ * `pkill -P <pid>` and `pgrep -P <pid>` select the children of one process the
+ * agent already has a PID for, so they carry none of the name-matching risk.
+ * The PID has to be a literal: `pkill -P "$(pgrep -f bun)"` is a name match
+ * wearing the carve-out's clothes. Any other flag (-f, -u, …) or a bare
+ * pattern operand also puts it back in scope.
+ */
+function isParentScoped(
+  cmd: EffectiveCommand,
+  name: "pkill" | "pgrep",
+): boolean {
+  if (cmd.name !== name) return false;
+  let sawParent = false;
+  for (let i = 0; i < cmd.args.length; i++) {
+    const arg = cmd.args[i].text;
+    if (arg === "-P") {
+      const pid = cmd.args[i + 1]?.text;
+      if (pid === undefined || !LITERAL_PID.test(pid)) return false;
+      sawParent = true;
+      i++; // the PID operand belongs to -P
+      continue;
+    }
+    if (/^-P\d+$/.test(arg)) {
+      sawParent = true;
+      continue;
+    }
+    return false; // another flag, or a name pattern
+  }
+  return sawParent;
+}
+
+/**
+ * A kill whose every operand is a literal PID or job spec already names its
+ * target, so an unrelated process lookup elsewhere in the line does not make it
+ * a name match. `kill` with no operands (`… | xargs kill`, `kill $(pgrep …)`)
+ * is taking its targets from somewhere else and does not qualify.
+ */
+function killsOnlyLiteralPids(cmd: EffectiveCommand): boolean {
+  const operands: string[] = [];
+  for (let i = 0; i < cmd.args.length; i++) {
+    const arg = cmd.args[i].text;
+    if (arg.startsWith("-")) {
+      if (arg === "-s" || arg === "-n") i++; // the signal is not a target
+      continue;
+    }
+    operands.push(arg);
+  }
+  return operands.length > 0 && operands.every((a) => LITERAL_PID.test(a));
+}
+
+/**
+ * commandCandidates, with input-redirection targets lifted out of the word
+ * stream first and re-attached to whatever command resolves.
+ *
+ * A redirection may PRECEDE the command - `< .env cat` and `2<.env cat` both
+ * open the file and then run `cat` - so leaving the target in the stream would
+ * put it in command position and lose the reader entirely. (The fd number of
+ * `2<` never reaches here: parseCommands drops it.) Only used by the reader
+ * check.
+ */
+function candidatesWithRedirects(words: ShellWord[]): EffectiveCommand[] {
+  const redirects = words.filter((w) => w.redirect === "input");
+  if (redirects.length === 0) return commandCandidates(words);
+  const rest = words.filter((w) => w.redirect !== "input");
+  return commandCandidates(rest).map((cmd) => ({
+    name: cmd.name,
+    args: [...cmd.args, ...redirects],
+  }));
+}
+
+/**
+ * The line and every `bash -c` payload it runs, followed into the payloads
+ * they run in turn. Depth-limited because a payload can nest. Past the find
+ * budget, find lists are not followed: checkBashSafety refuses such a line
+ * before any check reads it.
+ */
+function commandLines(
+  command: string,
+  depth = 0,
+  budget?: FindBudget,
+): string[] {
+  if (memo && depth === 0 && !budget)
+    return memoized(memo.lines, command, () =>
+      commandLines(command, 0, findBudget()),
+    );
+  if (depth > 4) return [];
+  budget ??= findBudget();
+  const payloads = parseCommands(stripHeredocBodies(command))
+    .flatMap(commandCandidates)
+    .flatMap((candidate) => withFindRuns(candidate, budget))
+    .flatMap(shellPayloads);
+  return [
+    command,
+    ...payloads.flatMap((p) => commandLines(p, depth + 1, budget)),
+  ];
+}
+
+/** Every command a line runs, `bash -c` payloads and find lists included. */
+function collectCommands(
+  command: string,
+  keepInputTargets = false,
+  budget?: FindBudget,
+): EffectiveCommand[] {
+  if (memo && !budget)
+    return memoized(memo.commands[Number(keepInputTargets)], command, () =>
+      collectCommands(command, keepInputTargets, findBudget()),
+    );
+  budget ??= findBudget();
+  return commandLines(command).flatMap((line) =>
+    parseCommands(stripHeredocBodies(line), keepInputTargets)
+      .flatMap(keepInputTargets ? candidatesWithRedirects : commandCandidates)
+      .flatMap((candidate) => withFindRuns(candidate, budget)),
+  );
+}
+
+/** Returns a denial reason, or null if the command kills nothing by name. */
+function checkProcessKill(command: string): string | null {
+  const commands = collectCommands(command);
+
+  for (const cmd of commands) {
+    if (
+      PATTERN_KILL_COMMANDS.includes(cmd.name) &&
+      !isParentScoped(cmd, "pkill")
+    )
+      return PATTERN_KILL_REASON;
+  }
+
+  // `pgrep -f X | xargs kill`, `kill $(pidof bun)`, and the read-loop spelling
+  // are the same kill with the name matching moved one step upstream. Judged
+  // across the whole command rather than per statement: shell loops and `;`
+  // scatter the two halves into separate statements, so a tighter window only
+  // moves the hole. Three things keep that width honest - `ps` counts as a
+  // lookup only alongside `grep`, the step that turns it into a name match;
+  // `pgrep -P <pid>` selects by parent, not by name; and a kill that names
+  // literal PIDs is left alone however the line reads.
+  const names = new Set(commands.map((c) => c.name));
+  const kills = commands.filter(
+    (c) => c.name === "kill" || PATTERN_KILL_COMMANDS.includes(c.name),
+  );
+  const lookups =
+    commands.some(
+      (c) =>
+        NAME_LOOKUP_COMMANDS.includes(c.name) && !isParentScoped(c, "pgrep"),
+    ) ||
+    (names.has("ps") && names.has("grep"));
+  if (lookups && kills.some((c) => !killsOnlyLiteralPids(c)))
+    return PATTERN_KILL_REASON;
+
+  return null;
+}
+
+// Tool inputs name their file under different keys: Read/Write/Edit use
+// `file_path`, NotebookEdit uses `notebook_path`, Grep uses `path` and `glob`.
+// The published SDK types offer
+// no tool-name -> input-shape registry (`ToolInputSchemas` is an untagged union
+// of shape-named interfaces), so the table below is maintained by hand - and
+// because a hand-maintained table goes stale, extraction falls back to a
+// key-name heuristic and finally fails CLOSED. A guarded tool whose path we
+// cannot find is denied, not waved through.
+type ToolPathSpec = {
+  /** Input keys naming what the call would touch, in check order. */
+  keys: readonly string[];
+  /**
+   * True for a tool whose target is optional and defaults to the working
+   * directory. An input with none of `keys` set is then "no particular file",
+   * which is a shape we DO recognize, so it is allowed rather than denied -
+   * fail-closed still covers every tool and every input we cannot read.
+   */
+  targetOptional?: boolean;
+};
+
+const TOOL_PATH_SPECS: Record<string, ToolPathSpec> = {
+  Read: { keys: ["file_path"] },
+  Write: { keys: ["file_path"] },
+  Edit: { keys: ["file_path"] },
+  MultiEdit: { keys: ["file_path"] },
+  NotebookRead: { keys: ["notebook_path"] },
+  NotebookEdit: { keys: ["notebook_path"] },
+  // Grep returns file contents, so it reads secrets as surely as Read does.
+  // `glob` counts alongside `path`: `glob: "*.pem"` picks out the same files.
+  // Both are optional - a Grep with neither is a search of the working
+  // directory, which this name-based rule has nothing to say about.
+  Grep: { keys: ["path", "glob"], targetOptional: true },
+  // Glob lists file names and reads no contents, so only its root counts.
+  // Hooked only below Standard (safety-hooks.ts).
+  Glob: { keys: ["path"], targetOptional: true },
+};
+
+/** Key names that carry a filesystem path, for tools not in the table above */
+const PATH_KEY_PATTERN = /path|file|dir/i;
+
+/**
+ * Every path a tool call would touch, or null when the input shape gives no
+ * answer - callers must treat null as "cannot verify" and deny. An empty array
+ * means the opposite: a recognized input that names no particular file.
+ */
+function collectToolPaths(
+  toolName: string,
+  toolInput: unknown,
+): string[] | null {
+  if (!toolInput || typeof toolInput !== "object") return null;
+  const record = toolInput as Record<string, unknown>;
+  const spec = TOOL_PATH_SPECS[toolName];
+
+  const paths: string[] = [];
+  for (const key of spec?.keys ?? []) {
+    const value = record[key];
+    if (typeof value === "string" && value) paths.push(value);
+  }
+  if (paths.length > 0) return paths;
+
+  // Unrecognized shape: take any string under a path-shaped key, so a tool that
+  // renames or adds a path field is still checked. This runs for an
+  // optional-target tool too, so a renamed `path` is caught rather than read as
+  // "no target given".
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value !== "string" || !value) continue;
+    if (PATH_KEY_PATTERN.test(key)) paths.push(value);
+  }
+  if (paths.length > 0) return paths;
+
+  return spec?.targetOptional ? [] : null;
+}
+
+function policyCwd(value: unknown): string | null {
+  if (typeof value !== "string" || !value || !isAbsolute(value)) return null;
+  return resolve(value);
+}
+
+/**
+ * Resolve ~ and absolute paths without cwd; relative paths require agent cwd.
+ * home is what ~ expands to; a literal ~/.isomux is office state whatever it is.
+ */
+function resolvePath(
+  filePath: string,
+  cwd: unknown,
+  home: string = homedir(),
+): string | null {
+  if (filePath === "~/.isomux") return ISOMUX_DIR;
+  if (filePath.startsWith("~/.isomux/")) {
+    return resolve(ISOMUX_DIR, filePath.slice("~/.isomux/".length));
+  }
+  if (filePath.startsWith("~/")) return resolve(home, filePath.slice(2));
+  if (filePath === "~") return resolve(home);
+  if (isAbsolute(filePath)) return resolve(filePath);
+  const base = policyCwd(cwd);
+  if (!base) return null;
+  const resolvedPath = resolve(base, filePath);
+  const literalStateRoot = resolve(homedir(), ".isomux");
+  if (isAtOrBelow(resolvedPath, literalStateRoot)) {
+    return resolve(ISOMUX_DIR, resolvedPath.slice(literalStateRoot.length + 1));
+  }
+  return resolvedPath;
+}
+
+function isAtOrBelow(filePath: string, root: string): boolean {
+  return filePath === root || filePath.startsWith(root + "/");
+}
+
+function isAtOrBelowStateRoot(filePath: string): boolean {
+  return isAtOrBelow(filePath, ISOMUX_DIR);
+}
+
+// The systemd user units the office owns (office-units.ts): an app reads its
+// proxy secret and its vault secrets from its environment, so a unit file or
+// a drop-in that applies to one, or a change to the user manager's
+// environment, would hand them to an agent at the next start. Accident
+// protection at the safety-hook level, not a boundary.
+type OfficeUnits = { appPrefix: string; officeUnit: string | null };
+
+const APP_UNIT_PREFIX = unitPrefixFor(AGENT_ROOT, AGENT_ROOT_IS_DEFAULT);
+
+let cgroupOfficeUnit: string | null | undefined;
+
+function officeUnits(context: PolicyContext): OfficeUnits {
+  let officeUnit = context.officeUnit;
+  if (officeUnit === undefined) {
+    if (cgroupOfficeUnit === undefined) {
+      try {
+        cgroupOfficeUnit = officeUnitFromCgroup(
+          readFileSync("/proc/self/cgroup", "utf8"),
+        );
+      } catch {
+        cgroupOfficeUnit = null;
+      }
+    }
+    officeUnit = cgroupOfficeUnit;
+  }
+  return { appPrefix: APP_UNIT_PREFIX, officeUnit };
+}
+
+// Every directory systemd reads user units and drop-ins from has one of these
+// names under a directory named systemd, so a name match covers them all,
+// XDG_CONFIG_DIRS and XDG_DATA_DIRS too, without the user manager's
+// environment.
+const UNIT_DIR_NAMES = new Set([
+  "user",
+  "user.control",
+  "transient",
+  "generator",
+  "generator.early",
+  "generator.late",
+]);
+
+type ProtectedSystemdWrite = "unit" | "environment";
+
+// What a write to `path` would change that the hooks protect: a unit or
+// drop-in of an office unit, the user manager's environment (systemd's
+// user.conf and user.conf.d, read at daemon-reexec, or an environment.d
+// file, read at each daemon-reload), or nothing. Checked as written and
+// after symlinks.
+function protectedSystemdWrite(
+  path: string,
+  units: OfficeUnits,
+): ProtectedSystemdWrite | null {
+  for (const candidate of new Set([path, realOrNearest(path)])) {
+    const parts = candidate.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === "environment.d") return "environment";
+      if (parts[i - 1] !== "systemd") continue;
+      if (parts[i] === "user.conf" || parts[i] === "user.conf.d")
+        return "environment";
+      const entry = parts[i + 1];
+      if (
+        UNIT_DIR_NAMES.has(parts[i]) &&
+        entry !== undefined &&
+        isProtectedUnitEntry(entry, units)
+      )
+        return "unit";
+    }
+  }
+  return null;
+}
+
+const UNIT_WRITE_REASON =
+  "Writing a systemd unit or drop-in for the Isomux office or its apps is not allowed: " +
+  "it changes how they start, and apps keep secrets in their environment.";
+const MANAGER_ENVIRONMENT_REASON =
+  "Changing the environment of the systemd user manager (`user.conf`, `user.conf.d`, " +
+  "`environment.d`, `systemctl set-environment`) is not allowed: it reaches every Isomux app " +
+  "at its next start, and apps keep secrets in their environment.";
+
+function protectedSystemdReason(kind: ProtectedSystemdWrite): string {
+  return kind === "unit" ? UNIT_WRITE_REASON : MANAGER_ENVIRONMENT_REASON;
+}
+
+// systemctl options that take the next word as their value (systemd 255
+// `systemctl --help`), so the value is not taken for the verb. With `=` they
+// take nothing more.
+const SYSTEMCTL_VALUE_OPTIONS = new Set([
+  "-H",
+  "--host",
+  "-M",
+  "--machine",
+  "-t",
+  "--type",
+  "-p",
+  "--property",
+  "-P",
+  "-s",
+  "--signal",
+  "-n",
+  "--lines",
+  "-o",
+  "--output",
+  "--state",
+  "--kill-whom",
+  "--kill-value",
+  "--root",
+  "--image",
+  "--image-policy",
+  "--job-mode",
+  "--what",
+  "--timestamp",
+  "--preset-mode",
+  "--drop-in",
+  "--message",
+  "--boot-loader-entry",
+  "--boot-loader-menu",
+  "--reboot-argument",
+  "--when",
+  "--check-inhibitors",
+]);
+
+const UNIT_TYPE_SUFFIX =
+  /\.(?:service|socket|target|timer|path|mount|automount|swap|slice|scope|device)$/;
+
+// A systemctl call that changes the user manager's environment (every unit it
+// starts later) or a unit the office owns, or null.
+function systemctlReason(command: string, units: OfficeUnits): string | null {
+  for (const cmd of collectCommands(command)) {
+    if (cmd.name !== "systemctl") continue;
+    const operands: ShellWord[] = [];
+    for (let i = 0; i < cmd.args.length; i++) {
+      const word = cmd.args[i];
+      if (word.redirect) continue;
+      if (word.text.startsWith("-") && word.text.length > 1) {
+        if (SYSTEMCTL_VALUE_OPTIONS.has(word.text)) i++;
+        continue;
+      }
+      operands.push(word);
+    }
+    const [verb, ...rest] = operands;
+    if (verb === undefined) continue;
+    if (verb.text === "set-environment" || verb.text === "import-environment")
+      return MANAGER_ENVIRONMENT_REASON;
+    if (verb.text !== "edit" && verb.text !== "set-property") continue;
+    // edit takes units; set-property one unit, then its assignments.
+    const names = verb.text === "edit" ? rest : rest.slice(0, 1);
+    for (const name of names) {
+      if (name.dynamic || /[$`*?[\]{}]/.test(name.text))
+        return UNIT_WRITE_REASON;
+      // systemctl adds .service to a name without a unit type.
+      const unit = UNIT_TYPE_SUFFIX.test(name.text)
+        ? name.text
+        : `${name.text}.service`;
+      if (isProtectedUnitEntry(unit, units)) return UNIT_WRITE_REASON;
+    }
+  }
+  return null;
+}
+
+/**
+ * The shell an action runs in. home is where its ~ starts, tmpDir its TMPDIR
+ * when the context gives one. units names the systemd units the office owns.
+ */
+type AgentShell = {
+  home: string;
+  tmpDir: string | null;
+  units: OfficeUnits;
+};
+
+function agentShell(context: PolicyContext): AgentShell {
+  const folder = (value: string | null | undefined): string | null => {
+    const trimmed = value?.trim();
+    return trimmed && isAbsolute(trimmed) ? resolve(trimmed) : null;
+  };
+  return {
+    home: folder(context.shellHome) ?? homedir(),
+    tmpDir: folder(context.shellTmpDir),
+    units: officeUnits(context),
+  };
+}
+
+function isProtectedRelativeCandidate(filePath: string): boolean {
+  if (isAbsolute(filePath) || filePath.startsWith("~/") || filePath === "~") {
+    return false;
+  }
+  return normalize(filePath)
+    .split("/")
+    .some((segment) => segment === ".isomux");
+}
+
+function denyMissingCwd(toolName: string, filePath: string): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      `Reason: Isomux could not resolve the relative path because the tool call ` +
+      `did not include a non-empty absolute agent cwd.\n\n` +
+      `${toolName} target: ${filePath}\n\n` +
+      `Tell the member that the safety hook received a missing or invalid cwd, ` +
+      `and use an absolute write target.`,
+  );
+}
+
+function denyUnverifiablePath(toolName: string, rule: string): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      `Reason: Isomux could not tell which file ${toolName} would touch, so it could not check ` +
+      `it against ${rule}. Guarded tools are denied rather than waved through when their input ` +
+      `shape isn't recognized.\n\n` +
+      `Tell the member which tool and which input fields hit this, so the guard can be updated.`,
+  );
+}
+
+/**
+ * Paths named by Codex's apply_patch envelope.
+ *
+ * Patch content is data, not shell text. Only control headers at the start of
+ * a line name files. A move touches both its Update source and destination.
+ * Null means the envelope does not identify a complete, supported path set;
+ * the caller denies that as unverifiable rather than treating it as a runtime
+ * checker fault.
+ */
+function extractApplyPatchPaths(patch: unknown): string[] | null {
+  if (typeof patch !== "string") return null;
+  const lines = patch.split("\n");
+  if (lines[0] !== "*** Begin Patch") return null;
+  if (lines.at(-1) !== "*** End Patch") return null;
+  const paths: string[] = [];
+  let section: "add" | "delete" | "update" | null = null;
+  let movedCurrentUpdate = false;
+  for (const line of lines.slice(1, -1)) {
+    const header = line.match(/^\*\*\* (Add|Delete|Update) File: (.+)$/);
+    if (header) {
+      const path = header[2].trim();
+      if (!path || path.includes("\0")) return null;
+      const operation = header[1];
+      if (operation === "Add") section = "add";
+      else if (operation === "Delete") section = "delete";
+      else if (operation === "Update") section = "update";
+      else return null;
+      movedCurrentUpdate = false;
+      paths.push(path);
+      continue;
+    }
+    const move = line.match(/^\*\*\* Move to: (.+)$/);
+    if (move) {
+      const path = move[1].trim();
+      if (
+        section !== "update" ||
+        movedCurrentUpdate ||
+        !path ||
+        path.includes("\0")
+      ) {
+        return null;
+      }
+      movedCurrentUpdate = true;
+      paths.push(path);
+      continue;
+    }
+    if (line.startsWith("*** ") && line !== "*** End of File") return null;
+  }
+  return paths.length > 0 ? paths : null;
+}
+
+function writeTargets(command: EffectiveCommand): ShellWord[] {
+  const redirects = command.args.filter((word) => word.redirect === "output");
+  const args = command.args.filter((word) => !word.redirect);
+  if (command.name === "dd") {
+    const outputs = args.filter((word) => word.text.startsWith("of="));
+    return [
+      ...redirects,
+      ...outputs.map((output) => ({
+        ...output,
+        text: output.text.slice("of=".length),
+      })),
+    ];
+  }
+  if (command.name === "truncate")
+    return [...redirects, ...truncateFileOperands(args)];
+  // -delete removes each start path and what is below it.
+  if (command.name === "find") {
+    const { starts, deletes, files } = findExpression(args);
+    return [...redirects, ...files, ...(deletes ? starts : [])];
+  }
+  if (COPY_COMMANDS.includes(command.name))
+    return [
+      ...redirects,
+      ...copyOperands({ ...command, args }).destinations,
+      ...namesInDirectory({ ...command, args }),
+    ];
+  if (command.name === "mv" || command.name === "ln")
+    return [
+      ...redirects,
+      ...args.filter((word) => !word.text.startsWith("-")),
+      ...namesInDirectory({ ...command, args }),
+    ];
+  // A program parses its options after the shell removed the quotes, so a
+  // quoted flag (`sed '-i'`) is still a flag.
+  if (command.name === "sed") {
+    const inPlace = args.some(
+      (word) =>
+        /^-[^-]*i/.test(word.text) ||
+        word.text === "--in-place" ||
+        word.text.startsWith("--in-place="),
+    );
+    return inPlace
+      ? [
+          ...redirects,
+          ...readerPathOperands(args, SED_GRAMMAR).map(
+            (text) =>
+              args.find((word) => word.text === text) ?? {
+                text,
+                quoted: false,
+              },
+          ),
+        ]
+      : redirects;
+  }
+  if (command.name === "perl") {
+    const { inPlace, files } = perlSwitches(args);
+    return inPlace ? [...redirects, ...files] : redirects;
+  }
+  if (!WRITE_COMMANDS.includes(command.name)) return redirects;
+  return [...redirects, ...args.filter((word) => !word.text.startsWith("-"))];
+}
+
+// The paths a copy, move or link makes when its destination is a directory:
+// each literal source's name below it. A name can be what makes a write
+// protected (a systemd unit, protectedSystemdWrite). A source that is not
+// literal adds nothing, as its name is unknown.
+function namesInDirectory(command: EffectiveCommand): ShellWord[] {
+  const { sources, destinations } = copyOperands(command);
+  const out: ShellWord[] = [];
+  for (const destination of destinations)
+    for (const source of sources) {
+      if (source.redirect || source.dynamic || /[$`*?[\]{}]/.test(source.text))
+        continue;
+      const name = basename(source.text);
+      if (!name || name === "." || name === "..") continue;
+      out.push({
+        ...destination,
+        text: `${destination.text.replace(/\/+$/, "")}/${name}`,
+      });
+    }
+  return out;
+}
+
+/** Output operands of truncate, excluding option values that are only read. */
+function truncateFileOperands(args: ShellWord[]): ShellWord[] {
+  const operands: ShellWord[] = [];
+  let endOfOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (!endOfOptions && word.text === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    if (
+      !endOfOptions &&
+      ["-r", "--reference", "-s", "--size"].includes(word.text)
+    ) {
+      i++;
+      continue;
+    }
+    if (!endOfOptions && word.text.startsWith("-")) continue;
+    operands.push(word);
+  }
+  return operands;
+}
+
+/**
+ * Perl's switch walk: whether the one-liner edits in place, and its input
+ * files without the program text. A switch that takes the rest of its cluster
+ * as a value ends the cluster, so `-MList::Util` and the program after `-e`
+ * never read as `-i`.
+ */
+function perlSwitches(args: ShellWord[]): {
+  inPlace: boolean;
+  files: ShellWord[];
+} {
+  const files: ShellWord[] = [];
+  let inPlace = false;
+  let programFromFlag = false;
+  let endOfOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    const text = word.text;
+    if (!endOfOptions && text === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    if (endOfOptions || !/^-[^-]/.test(text)) {
+      files.push(word);
+      continue;
+    }
+    for (let j = 1; j < text.length; j++) {
+      const flag = text[j];
+      const rest = text.slice(j + 1);
+      if (flag === "e" || flag === "E") {
+        programFromFlag = true;
+        if (!rest) i++;
+        break;
+      }
+      // The rest of the cluster is the backup extension (`-pi.bak`).
+      if (flag === "i") {
+        inPlace = true;
+        break;
+      }
+      if (flag === "I") {
+        if (!rest) i++;
+        break;
+      }
+      if ("MmxFDV".includes(flag)) break;
+      if (flag === "d" && /^[t:]/.test(rest)) break;
+      if (flag === "0") j += /^(?:x[0-9a-fA-F]*|[0-7]*)/.exec(rest)![0].length;
+      else if (flag === "l") j += /^[0-7]*/.exec(rest)![0].length;
+      else if (flag === "C")
+        j += /^(?:\d+|[IOEioeSDALa]*)/.exec(rest)![0].length;
+    }
+  }
+  if (!programFromFlag) files.shift();
+  return { inPlace, files };
+}
+
+function dynamicDirectoryTarget(target: ShellWord | undefined): boolean {
+  return (
+    !target ||
+    target.dynamic ||
+    target.text.includes("$") ||
+    target.text.includes("``")
+  );
+}
+
+/**
+ * What a shell line may have put in each variable, so a write through `$D`
+ * is checked like the path D holds. Scope is flat and assignments apply to
+ * the whole line, so every value a name gets on the line counts: this fails
+ * closed. `state` marks a name Isomux sets to a state path; `unresolvable`
+ * one whose value the hook cannot follow (printf -v, a chain past the cap).
+ * read, mapfile and a variable from an earlier call stay untracked.
+ */
+type VariableValue = { text: string; raws: string[] };
+type Variable = {
+  values: VariableValue[];
+  state: boolean;
+  unresolvable: boolean;
+};
+type Variables = Map<string, Variable>;
+
+// Past this many values a name, or combinations a target, are unresolvable.
+const VARIABLE_VALUE_CAP = 32;
+const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/;
+const DECLARATION_BUILTINS = [
+  "export",
+  "declare",
+  "local",
+  "readonly",
+  "typeset",
+];
+// $NAME, ${NAME}, ${NAME[i]}, ${NAME<op>...} and ${!...}.
+const VARIABLE_REFERENCE =
+  /\$(?:\{(!?)([A-Za-z_][A-Za-z0-9_]*)?(?:\[[^\]]*\])?[^}]*\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+const PATH_DELIMITERS = /[/)"'}\s(=`;|&<>]/;
+
+// HOME starts as "~", so $HOME and a leading ~ both resolve from the shell's
+// home (resolvePath), and through every value HOME gets on the line. TMPDIR
+// is followed only when the context gives the shell's own.
+function seededVariables(shell: AgentShell): Variables {
+  const variables: Variables = new Map(
+    STATE_PATH_VARIABLES.map((name) => [
+      name,
+      { values: [], state: true, unresolvable: false },
+    ]),
+  );
+  variables.set("HOME", {
+    values: [{ text: "~", raws: [] }],
+    state: false,
+    unresolvable: false,
+  });
+  if (shell.tmpDir)
+    variables.set("TMPDIR", {
+      values: [{ text: shell.tmpDir, raws: [] }],
+      state: false,
+      unresolvable: false,
+    });
+  return variables;
+}
+
+function namesIsomuxSegment(text: string): boolean {
+  return text.split(PATH_DELIMITERS).includes(".isomux");
+}
+
+/**
+ * The texts a word may expand to with the names tracked so far. A reference
+ * to an untracked name stays as written.
+ */
+function expandVariables(
+  word: { text: string; raw?: string },
+  variables: Variables,
+): {
+  state: boolean;
+  unresolvable: boolean;
+  expanded: boolean;
+  results: VariableValue[];
+} {
+  let state = false;
+  let unresolvable = false;
+  let expanded = false;
+  let results: VariableValue[] = [{ text: "", raws: [word.raw ?? word.text] }];
+  let last = 0;
+  const append = (text: string) => {
+    for (const result of results) result.text += text;
+  };
+  for (const match of word.text.matchAll(VARIABLE_REFERENCE)) {
+    append(word.text.slice(last, match.index));
+    last = match.index + match[0].length;
+    const name = match[2] ?? match[3];
+    if (match[1] === "!") {
+      unresolvable = true;
+      append(match[0]);
+      continue;
+    }
+    const variable = name ? variables.get(name) : undefined;
+    if (!variable) {
+      append(match[0]);
+      continue;
+    }
+    expanded = true;
+    if (variable.state) state = true;
+    if (variable.unresolvable) unresolvable = true;
+    if (variable.values.length === 0) {
+      append(match[0]);
+      continue;
+    }
+    if (results.length * variable.values.length > VARIABLE_VALUE_CAP) {
+      unresolvable = true;
+      append(match[0]);
+      continue;
+    }
+    results = results.flatMap((result) =>
+      variable.values.map((value) => ({
+        text: result.text + value.text,
+        raws: [...result.raws, ...value.raws],
+      })),
+    );
+  }
+  append(word.text.slice(last));
+  return { state, unresolvable, expanded, results };
+}
+
+/**
+ * A leading ~ expands from HOME: the shell's home (the seeded "~", which
+ * resolvePath resolves) and every value HOME gets on the line.
+ */
+function expandTilde(
+  results: VariableValue[],
+  variables: Variables,
+): {
+  state: boolean;
+  unresolvable: boolean;
+  expanded: boolean;
+  results: VariableValue[];
+} {
+  const home = variables.get("HOME");
+  const leading = (text: string) => text === "~" || text.startsWith("~/");
+  if (!home || !results.some((result) => leading(result.text)))
+    return { state: false, unresolvable: false, expanded: false, results };
+  let expanded = false;
+  const expansions = results.flatMap((result) =>
+    leading(result.text)
+      ? home.values.map((value) => {
+          if (value.text !== "~") expanded = true;
+          return {
+            text: value.text + result.text.slice(1),
+            raws: [...result.raws, ...value.raws],
+          };
+        })
+      : [result],
+  );
+  return {
+    state: home.state,
+    unresolvable: home.unresolvable || expansions.length > VARIABLE_VALUE_CAP,
+    expanded,
+    results: expansions,
+  };
+}
+
+/** Every value given to a variable on the line, in source order. */
+function collectVariables(
+  syntax: ShellSyntax[],
+  inherited: Variables,
+): Variables {
+  const variables: Variables = new Map(
+    [...inherited].map(([name, variable]) => [
+      name,
+      { ...variable, values: [...variable.values] },
+    ]),
+  );
+  const entry = (name: string): Variable => {
+    let variable = variables.get(name);
+    if (!variable) {
+      variable = { values: [], state: false, unresolvable: false };
+      variables.set(name, variable);
+    }
+    return variable;
+  };
+  const assign = (name: string, word: { text: string; raw?: string }) => {
+    const { state, unresolvable, results } = expandVariables(word, variables);
+    const variable = entry(name);
+    if (state) variable.state = true;
+    if (unresolvable) variable.unresolvable = true;
+    for (const result of results) {
+      if (variable.values.some((value) => value.text === result.text)) continue;
+      if (variable.values.length >= VARIABLE_VALUE_CAP) {
+        variable.unresolvable = true;
+        break;
+      }
+      variable.values.push(result);
+    }
+  };
+  const assignWord = (word: ShellWord) => {
+    const match = ASSIGNMENT.exec(word.text);
+    if (!match) return false;
+    const raw = word.raw ?? word.text;
+    assign(match[1], {
+      text: word.text.slice(match[0].length),
+      raw: raw.slice(raw.indexOf("=") + 1),
+    });
+    return true;
+  };
+  // NAME=( ... ) arrives as `NAME=`, then a ( operator, then the elements.
+  const visit = (nodes: ShellSyntax[]) => {
+    for (let n = 0; n < nodes.length; n++) {
+      const node = nodes[n];
+      if (!("words" in node)) continue;
+      for (const substitution of node.substitutions) visit(substitution);
+      const words = node.words.filter((word) => !word.redirect);
+      const lastWord = words.at(-1);
+      const next = nodes[n + 1];
+      const opensArray =
+        lastWord &&
+        !lastWord.quoted &&
+        next &&
+        "operator" in next &&
+        next.operator === "(" &&
+        ASSIGNMENT.exec(lastWord.text)?.[0].length === lastWord.text.length;
+      const candidates = commandCandidates(words);
+      // Assignments before the command, also those a wrapper passes on
+      // (`env D=x sh -c ...`, `sudo D=x ...`).
+      const commandStart = candidates.length
+        ? words.length - candidates.at(-1)!.args.length - 1
+        : words.length;
+      for (const word of words.slice(0, commandStart)) assignWord(word);
+      for (const candidate of candidates) {
+        if (DECLARATION_BUILTINS.includes(candidate.name)) {
+          // A nameref (-n) reads another variable by name: unresolvable.
+          const nameref = candidate.args.some((word) =>
+            /^[-+][A-Za-z]*n/.test(word.text),
+          );
+          for (const word of candidate.args) {
+            if (!nameref) assignWord(word);
+            else if (/^[A-Za-z_]/.test(word.text))
+              entry(
+                /^[A-Za-z_][A-Za-z0-9_]*/.exec(word.text)![0],
+              ).unresolvable = true;
+          }
+        } else if (
+          (candidate.name === "for" || candidate.name === "select") &&
+          candidate.args[1]?.text === "in" &&
+          /^[A-Za-z_][A-Za-z0-9_]*$/.test(candidate.args[0]?.text ?? "")
+        ) {
+          for (const word of candidate.args.slice(2))
+            assign(candidate.args[0].text, word);
+        } else if (candidate.name === "printf") {
+          candidate.args.forEach((word, index) => {
+            const name =
+              word.text === "-v"
+                ? candidate.args[index + 1]?.text
+                : /^-v./.test(word.text)
+                  ? word.text.slice(2)
+                  : undefined;
+            if (name) entry(name).unresolvable = true;
+          });
+        }
+      }
+      if (opensArray) {
+        n++; // the ( operator
+        const elements = nodes[n + 1];
+        if (elements && "words" in elements) {
+          const name = ASSIGNMENT.exec(lastWord.text)![1];
+          for (const word of elements.words) assign(name, word);
+          n++;
+        }
+      }
+    }
+  };
+  visit(syntax);
+  return variables;
+}
+
+// null means the envelope omitted cwd; UNKNOWN_DIRECTORY means a shell operation
+// made it unresolvable. Keep the causes separate for the denial message.
+const UNKNOWN_DIRECTORY = Symbol("unknown shell directory");
+type ShellDirectory = string | null | typeof UNKNOWN_DIRECTORY;
+type DirectorySet = Set<ShellDirectory>;
+type DirectoryFlow = { success: DirectorySet; failure: DirectorySet };
+
+function unionDirectories(...sets: DirectorySet[]): DirectorySet {
+  return new Set(sets.flatMap((set) => [...set]));
+}
+
+/** Commands that can move the shell they run in: trap through its payload. */
+const DIRECTORY_COMMANDS = ["cd", "pushd", "popd", "eval", "trap"];
+
+const LOOP_KEYWORDS = ["for", "select", "while", "until"];
+
+function denyShellPath(filePath: string, nonLiteral: boolean): PolicyDecision {
+  return deny(
+    `BLOCKED by Isomux safety hooks\n\n` +
+      (nonLiteral
+        ? `Reason: Isomux could not resolve the write target because it is not a literal path.\n\n`
+        : `Reason: Isomux could not resolve the relative write target after a shell directory change.\n\n`) +
+      `Bash target: ${filePath}\n\n` +
+      `Tell the member which shell target could not be resolved, and use an absolute write target.`,
+  );
+}
+
+/**
+ * True when bash may look a relative cd target up through CDPATH or a
+ * cdable_vars variable. It never does for an absolute, `~`, `.` or `..` target.
+ */
+function cdMaySearch(target: string): boolean {
+  return !(
+    isAbsolute(target) ||
+    target === "~" ||
+    target.startsWith("~/") ||
+    /^\.\.?(?:\/|$)/.test(target)
+  );
+}
+
+function shellWriteDecision(
+  command: string,
+  initialCwd: unknown,
+  shell: AgentShell,
+): PolicyDecision | null {
+  return shellWriteFlow(command, initialCwd, shell, 0).decision;
+}
+
+function shellWriteFlow(
+  command: string,
+  initialCwd: unknown,
+  shell: AgentShell,
+  depth: number,
+  inheritedDirectories?: DirectorySet,
+  inheritedCdSearch = false,
+  inheritedVariables?: Variables,
+  runBudget: FindBudget = findBudget(),
+): { decision: PolicyDecision | null; flow: DirectoryFlow } {
+  // CDPATH and cdable_vars can send a relative cd anywhere, so with either
+  // named on the line such a cd leaves the directory unresolved.
+  const cdSearch =
+    inheritedCdSearch || /\b(?:CDPATH|cdable_vars)\b/.test(command);
+  const syntax: ShellSyntax[] = [];
+  parseCommands(stripHeredocBodies(command), false, true, syntax);
+  const variables = collectVariables(
+    syntax,
+    inheritedVariables ?? seededVariables(shell),
+  );
+  let decision: PolicyDecision | null = null;
+  const unchanged = (directories: DirectorySet): DirectoryFlow => ({
+    success: directories,
+    failure: directories,
+  });
+  const denyStateRoot = () =>
+    denyMessage(
+      "Writing to ~/.isomux/ is not allowed. This directory is managed by the Isomux server. " +
+        "Read operations (cat, ls, grep, etc.) are permitted. " +
+        "Do not write there another way, such as through a script or a variable.",
+      command,
+    );
+  const checkTarget = (target: ShellWord, directories: DirectorySet) => {
+    const { state, unresolvable, expanded, results } = target.dynamic
+      ? expandVariables(target, variables)
+      : {
+          state: false,
+          unresolvable: false,
+          expanded: false,
+          results: [{ text: target.text, raws: [] }],
+        };
+    const tilde = expandTilde(results, variables);
+    if (state || tilde.state) {
+      decision = denyStateRoot();
+      return;
+    }
+    if (unresolvable || tilde.unresolvable) {
+      decision = denyShellPath(target.text, true);
+      return;
+    }
+    for (const result of tilde.results) {
+      // Do not turn a shell expansion into a fictitious literal directory.
+      // This tightening is bounded to .isomux; a variable that holds a path
+      // outside the state root stays allowed.
+      const dynamic =
+        expanded || tilde.expanded
+          ? /[$`*?[\]{}]/.test(result.text)
+          : Boolean(target.dynamic);
+      if (dynamic && [result.text, ...result.raws].some(namesIsomuxSegment)) {
+        decision = denyShellPath(target.text, true);
+        return;
+      }
+      if (checkResolved(result.text, target, directories)) return;
+    }
+  };
+  // text is the target after expansion; messages name the target as written.
+  const checkResolved = (
+    text: string,
+    target: ShellWord,
+    directories: DirectorySet,
+  ): boolean => {
+    for (const directory of directories) {
+      const resolved = resolvePath(text, directory, shell.home);
+      if (
+        resolved === null &&
+        (directory === UNKNOWN_DIRECTORY || isProtectedRelativeCandidate(text))
+      ) {
+        decision =
+          directory === UNKNOWN_DIRECTORY
+            ? denyShellPath(target.text, Boolean(target.dynamic))
+            : denyMissingCwd("Bash", target.text);
+        return true;
+      }
+      if (resolved !== null && isAtOrBelowStateRoot(resolved)) {
+        decision = denyStateRoot();
+        return true;
+      }
+      const systemd =
+        resolved === null ? null : protectedSystemdWrite(resolved, shell.units);
+      if (systemd !== null) {
+        decision = denyMessage(protectedSystemdReason(systemd), command);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Where a literal directory operand leads from each directory, as cd goes:
+  // ~ expands from HOME as the line sets it.
+  const resolveDirectory = (
+    text: string,
+    directories: DirectorySet,
+  ): ShellDirectory[] => {
+    const tilde = expandTilde([{ text, raws: [] }], variables);
+    if (tilde.state || tilde.unresolvable) return [UNKNOWN_DIRECTORY];
+    return [...directories].flatMap((directory) =>
+      tilde.results.map(
+        (result) =>
+          resolvePath(result.text, directory, shell.home) ?? UNKNOWN_DIRECTORY,
+      ),
+    );
+  };
+
+  // A command name with an expansion runs whatever it expands to: a variable,
+  // a substitution, a glob or a brace expansion ({cd,~}). It is known only
+  // when each value is a plain name; ${X:-cd} and the like are not read. The
+  // keywords [, [[ and { are no expansion.
+  const expandedNameMayMove = (word: ShellWord): boolean => {
+    if (!/[$`*?[{]/.test(word.text) || ["[", "[[", "{"].includes(word.text))
+      return false;
+    if (
+      !/^(?:[^$`*?[{]|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])|\$\{[A-Za-z_][A-Za-z0-9_]*\})*$/.test(
+        word.text,
+      )
+    )
+      return true;
+    const { state, unresolvable, results } = expandVariables(word, variables);
+    return (
+      state ||
+      unresolvable ||
+      results.some((result) => {
+        const name = result.text.replace(/^.*\//, "");
+        return (
+          !/^[A-Za-z0-9_.+/-]+$/.test(result.text) ||
+          DIRECTORY_COMMANDS.includes(name) ||
+          COMMAND_WRAPPERS.includes(name) ||
+          SHELL_COMMANDS.includes(name)
+        );
+      })
+    );
+  };
+
+  const simple = (
+    node: Extract<ShellSyntax, { words: ShellWord[] }>,
+    directories: DirectorySet,
+  ): DirectoryFlow => {
+    for (const substitution of node.substitutions) {
+      // Substitutions run in a child shell; their cd cannot move the parent.
+      walk(substitution, directories);
+    }
+    const redirects = node.words.filter((word) => word.redirect === "output");
+    const commandWords = node.words.filter(
+      (word) => word.redirect !== "output",
+    );
+    const candidates = commandCandidates(commandWords);
+    if (candidates.length === 0) {
+      for (const target of redirects) checkTarget(target, directories);
+    }
+    let success = directories;
+    let failure = directories;
+    for (const candidate of candidates) {
+      for (const target of writeTargets({
+        ...candidate,
+        args: [...candidate.args, ...redirects],
+      })) {
+        checkTarget(target, directories);
+      }
+      // A find list is a command of its own, run in a child. The first
+      // refusal stands: a later run would only name the same write again.
+      const runs = takeFindRuns(candidate, runBudget);
+      if (!runs) decision = denyShellPath("{}", true);
+      else {
+        for (const run of runs) {
+          if (decision) break;
+          // -execdir runs in the directory of each path: the one that holds
+          // S for S itself, and S or below it for the rest.
+          const start = run.directory;
+          const runDirectories = !start
+            ? directories
+            : dynamicDirectoryTarget(start)
+              ? new Set<ShellDirectory>([UNKNOWN_DIRECTORY])
+              : new Set<ShellDirectory>(
+                  // dirname of the text would turn `~` and `..` into `.`.
+                  resolveDirectory(start.text, directories).flatMap(
+                    (path): ShellDirectory[] =>
+                      typeof path === "string" ? [dirname(path), path] : [path],
+                  ),
+                );
+          simple({ words: run.words, substitutions: [] }, runDirectories);
+        }
+      }
+      if (candidate.name === "popd" || candidate.name === "pushd") {
+        success = new Set([UNKNOWN_DIRECTORY]);
+      } else if (candidate.name === "cd") {
+        const target = candidate.args.find(
+          (word) => !word.text.startsWith("-"),
+        );
+        if (
+          dynamicDirectoryTarget(target) ||
+          (cdSearch && cdMaySearch(target!.text))
+        ) {
+          success = new Set([UNKNOWN_DIRECTORY]);
+        } else {
+          // cd ~ goes where a write to ~ does.
+          success = new Set(resolveDirectory(target!.text, directories));
+        }
+      }
+      // eval runs its payload in this shell, so the payload's directory flow
+      // becomes this command's; bash -c runs it in a child. An expansion in the
+      // payload, or a payload past the nesting limit, can hold any cd.
+      const evalFollows =
+        candidate.name === "eval" &&
+        depth < 4 &&
+        !candidate.args.some((word) => !word.redirect && word.dynamic);
+      if (candidate.name === "eval" && !evalFollows) {
+        success = failure = new Set([UNKNOWN_DIRECTORY]);
+      }
+      if (depth < 4) {
+        for (const payload of shellPayloads(candidate)) {
+          const nested = shellWriteFlow(
+            payload,
+            initialCwd,
+            shell,
+            depth + 1,
+            directories,
+            cdSearch,
+            variables,
+            runBudget,
+          );
+          if (nested.decision) decision = nested.decision;
+          if (evalFollows) ({ success, failure } = nested.flow);
+        }
+      }
+      // A trap payload runs in this shell before later commands (DEBUG), and
+      // a command name from an expansion can be cd.
+      if (
+        (candidate.name === "trap" &&
+          candidate.args.some(
+            (word) => !word.redirect && !word.text.startsWith("-"),
+          )) ||
+        expandedNameMayMove(
+          commandWords[commandWords.length - candidate.args.length - 1],
+        )
+      ) {
+        success = failure = new Set([UNKNOWN_DIRECTORY]);
+      }
+    }
+    // A failed cd leaves the old directory in place. && takes only success;
+    // || takes only failure; ; and newline must preserve both possibilities.
+    return { success, failure };
+  };
+
+  const walk = (
+    nodes: ShellSyntax[],
+    directories: DirectorySet,
+  ): DirectoryFlow => {
+    type Node =
+      | {
+          kind: "simple";
+          command: Extract<ShellSyntax, { words: ShellWord[] }>;
+        }
+      | { kind: "group"; body: Node; redirects: Node[] }
+      | { kind: "job"; body: Node }
+      | { kind: "binary"; operator: string; left: Node; right: Node }
+      | { kind: "empty" };
+    const empty: Node = { kind: "empty" };
+    const precedence: Record<string, number> = {
+      ";": 1,
+      "\n": 1,
+      "&&": 2,
+      "||": 2,
+      "|": 3,
+      "|&": 3,
+    };
+    const values: Node[] = [];
+    const operators: string[] = [];
+    const starts: number[] = [];
+    // Token index of each open (, of each statement separator at depth 0,
+    // and of the first syntax this grammar cannot follow.
+    const parens: number[] = [];
+    const separators: number[] = [];
+    let index = 0;
+    let needsValue = true;
+    let opaqueAt = Infinity;
+    const markOpaque = (at: number) => {
+      opaqueAt = Math.min(opaqueAt, at);
+    };
+    const reduce = () => {
+      const operator = operators.pop()!;
+      const right = values.pop() ?? empty;
+      const left = values.pop() ?? empty;
+      values.push({ kind: "binary", operator, left, right });
+    };
+    const append = (node: Node) => {
+      if (!needsValue) {
+        const previous = values.at(-1);
+        if (
+          previous?.kind === "group" &&
+          node.kind === "simple" &&
+          node.command.words.every(
+            (word) => word.redirect || /^\d+$/.test(word.text),
+          )
+        ) {
+          previous.redirects.push(node);
+          return;
+        }
+        // Functions and other syntax outside this small shell grammar do not
+        // establish a trustworthy directory. Still inspect every named target.
+        markOpaque(index);
+        const left = values.pop() ?? empty;
+        values.push({ kind: "binary", operator: ";", left, right: node });
+      } else values.push(node);
+      needsValue = false;
+    };
+    // Build the precedence tree with stacks, so long lists and deeply nested
+    // groups use linear space instead of recursion and repeated array copies.
+    for (; index < nodes.length; index++) {
+      const token = nodes[index];
+      if ("words" in token) {
+        const words = token.words.filter((word) => word.redirect !== "output");
+        const candidates = commandCandidates(words);
+        // A function body runs at the call, not where it is defined, and a
+        // loop body can run its cd any number of times.
+        const head = candidates.length
+          ? words.slice(0, words.length - candidates[0].args.length)
+          : words;
+        if (
+          candidates.some((candidate) => candidate.name === "function") ||
+          head.some((word) => LOOP_KEYWORDS.includes(word.text))
+        )
+          markOpaque(index);
+        append({ kind: "simple", command: token });
+      } else if (token.operator === "(") {
+        if (!needsValue) markOpaque(index);
+        operators.push("(");
+        starts.push(values.length);
+        parens.push(index);
+        needsValue = true;
+      } else if (token.operator === ")") {
+        if (needsValue && operators.at(-1) !== "(") values.push(empty);
+        while (operators.length && operators.at(-1) !== "(") reduce();
+        if (operators.pop() !== "(") markOpaque(index);
+        parens.pop();
+        const start = starts.pop() ?? 0;
+        const body = values.length > start ? values.pop()! : empty;
+        needsValue = true;
+        append({ kind: "group", body, redirects: [] });
+      } else {
+        if (needsValue) {
+          // Newlines after &&, ||, or | continue the same command.
+          if (token.operator === "\n") continue;
+          values.push(empty);
+        } else if (
+          (token.operator === ";" || token.operator === "\n") &&
+          parens.length === 0
+        )
+          separators.push(index);
+        // & ends one and-or list and makes it a job; the list after it runs
+        // in the parent as after ;.
+        let operator = token.operator;
+        if (operator === "&") {
+          while (
+            operators.length &&
+            operators.at(-1) !== "(" &&
+            precedence[operators.at(-1)!] >= precedence["&&"]
+          )
+            reduce();
+          values.push({ kind: "job", body: values.pop() ?? empty });
+          operator = ";";
+        }
+        while (
+          operators.length &&
+          operators.at(-1) !== "(" &&
+          precedence[operators.at(-1)!] >= precedence[operator]
+        )
+          reduce();
+        operators.push(operator);
+        needsValue = true;
+      }
+    }
+    if (needsValue && operators.length) values.push(empty);
+    while (operators.length) {
+      if (operators.at(-1) === "(") operators.pop();
+      else reduce();
+    }
+    // An unclosed ( is found only here, but its index can come before a
+    // function found earlier: take the smallest index of all.
+    for (const at of parens) markOpaque(at);
+    // A ( after a value leaves an extra value; it is marked where it opens.
+    if (values.length > 1 && opaqueAt === Infinity) markOpaque(0);
+    const opaque = opaqueAt !== Infinity;
+    // Statements before the first opaque one run in order and leave the
+    // suffix's input exact. The suffix holds no separator before its opaque
+    // token, so it does not split again.
+    const split = separators.findLast((at) => at < opaqueAt);
+    if (opaque && split !== undefined) {
+      const prefix = walk(nodes.slice(0, split), directories);
+      return walk(
+        nodes.slice(split + 1),
+        unionDirectories(prefix.success, prefix.failure),
+      );
+    }
+    const hasDirectoryChange = nodes.some((node) => {
+      if (!("words" in node)) return false;
+      // Opaque syntax has no complete command grammar. A keyword list here
+      // could hide a directory change behind an unrecognized control word.
+      // The shell removes quotes, so 'cd' runs cd; eval can run one.
+      const words = node.words.filter((word) => !word.redirect);
+      return (
+        words.some((word) => DIRECTORY_COMMANDS.includes(word.text)) ||
+        commandCandidates(words).some((candidate) =>
+          expandedNameMayMove(words[words.length - candidate.args.length - 1]),
+        )
+      );
+    });
+    let result = unchanged(directories);
+    const pending: Array<() => void> = [];
+    const schedule = (
+      node: Node,
+      input: DirectorySet,
+      receive: (flow: DirectoryFlow) => void,
+    ) => {
+      const finish = (flow: DirectoryFlow) => pending.push(() => receive(flow));
+      pending.push(() => {
+        if (decision || input.size === 0 || node.kind === "empty") {
+          finish(unchanged(input));
+          return;
+        }
+        if (node.kind === "simple") {
+          finish(
+            simple(
+              node.command,
+              opaque && hasDirectoryChange
+                ? new Set([UNKNOWN_DIRECTORY])
+                : input,
+            ),
+          );
+          return;
+        }
+        if (node.kind === "job") {
+          // A job runs in a child and returns at once.
+          schedule(node.body, input, () => finish(unchanged(input)));
+          return;
+        }
+        if (node.kind === "group") {
+          schedule(node.body, input, () => {
+            // A group's redirects open in the parent, and cd in the child
+            // never changes either parent status branch.
+            finish(unchanged(input));
+            for (const redirect of node.redirects)
+              schedule(redirect, input, () => {});
+          });
+          return;
+        }
+        schedule(node.left, input, (left) => {
+          switch (node.operator) {
+            case "&&":
+              schedule(node.right, left.success, (right) =>
+                finish({
+                  success: right.success,
+                  failure: unionDirectories(left.failure, right.failure),
+                }),
+              );
+              break;
+            case "||":
+              schedule(node.right, left.failure, (right) =>
+                finish({
+                  success: unionDirectories(left.success, right.success),
+                  failure: right.failure,
+                }),
+              );
+              break;
+            case "|":
+            case "|&":
+              schedule(node.right, input, () => finish(unchanged(input)));
+              break;
+            default: {
+              const next = unionDirectories(left.success, left.failure);
+              schedule(node.right, next, finish);
+            }
+          }
+        });
+      });
+    };
+    for (const node of values)
+      schedule(node, directories, (flow) => {
+        result = flow;
+      });
+    while (pending.length) pending.pop()!();
+    return result;
+  };
+
+  const flow = walk(
+    syntax,
+    inheritedDirectories ?? new Set([policyCwd(initialCwd)]),
+  );
+  return { decision, flow };
+}
+
+function checkBashSafety(
+  commandValue: unknown,
+  cwd: unknown,
+  codexHome: string | null | undefined,
+  shell: AgentShell,
+): PolicyDecision {
+  const outer = memo;
+  memo = {
+    parses: [0, 1, 2, 3].map(() => new Map<string, ShellWord[][]>()),
+    lines: new Map(),
+    commands: [0, 1].map(() => new Map<string, EffectiveCommand[]>()),
+  };
+  try {
+    return checkBashCommand(commandValue, cwd, codexHome, shell);
+  } finally {
+    memo = outer;
+  }
+}
+
+function checkBashCommand(
+  commandValue: unknown,
+  cwd: unknown,
+  codexHome: string | null | undefined,
+  shell: AgentShell,
+): PolicyDecision {
+  const command = commandValue;
+  if (typeof command !== "string" || !command) return allow();
+
+  // Past the budget no check follows every find list, so refuse first.
+  if (findRunsPastCap(command)) return denyShellPath("{}", true);
+
+  const protectedWrite = shellWriteDecision(command, cwd, shell);
+  if (protectedWrite) return protectedWrite;
+
+  const systemctl = systemctlReason(command, shell.units);
+  if (systemctl) return denyMessage(systemctl, command);
+
+  // Check process kills. This one gets the raw command: it does its own
+  // quote handling (quoted payloads hide a command word, quoted prose does not
+  // reach command position), which blanket quote stripping would defeat.
+  const killReason = checkProcessKill(command);
+  if (killReason) return denyMessage(killReason, command);
+
+  if (usesAdminSocket(command)) {
+    return denyMessage(
+      `The Isomux admin socket mints owner sign-in links, and an ` +
+        `agent may not use it. This text check covers recognized command ` +
+        `forms only.`,
+      command,
+      "none",
+    );
+  }
+
+  const tunnel = checkOutboundTunnel(command);
+  if (tunnel) {
+    return denyMessage(
+      `An agent may not open a tunnel (\`${tunnel.form}\`). ` +
+        `This text check covers recognized command forms only; a renamed binary ` +
+        `or interpreter can bypass it.`,
+      command,
+    );
+  }
+
+  // Check sensitive file reads via shell commands (cat .env, grep KEY .env,
+  // sed -n 1p id_rsa, ...). Runs on the RAW command, not quote-blanked text: the
+  // reader grammar needs the words themselves, quotes resolved rather than
+  // blanked, and a wrapper or `bash -c` payload hides the reader entirely.
+  const storeSearch = bashStoreSearchRoot(command, cwd);
+  if (storeSearch !== null) return denyStoreSearch(storeSearch, "Bash");
+
+  const environWord = bashForeignEnvironWord(command, cwd);
+  if (environWord !== null || bashPrintsEnvironments(command))
+    return denyMessage(ENVIRON_REASON, command, "none");
+
+  const procSearch = bashProcSearchRoot(command, cwd);
+  if (procSearch !== null) return denyProcSearch(procSearch, "Bash");
+
+  const secretTarget = bashSensitiveReadTarget(command, cwd, codexHome);
+  if (secretTarget) {
+    return denyMessage(
+      `"${basename(secretTarget)}" may contain secrets. Agents are not allowed ` +
+        `to read sensitive files (.env, private keys, credentials, etc.). ` +
+        `If you need a value from this file, ask the member to provide it.`,
+      command,
+      "none",
+    );
+  }
+
+  // Each command is judged on its own: a safe fragment such as
+  // `git checkout -b x` must not let `&& git reset --hard` through with it.
+  // The parser supplies the commands, so a `bash -c` payload and a
+  // substitution inside double quotes are judged as well, and a quoted
+  // flag reads as the flag.
+  const runsLn = collectCommands(command).some((cmd) => cmd.name === "ln");
+  for (const line of commandLines(command)) {
+    for (const words of parseCommands(stripHeredocBodies(line), true, true)) {
+      const reason = destructiveReason(words, runsLn);
+      if (reason) return denyMessage(reason, command);
+    }
+  }
+
+  return allow();
+}
+
+/**
+ * Words as the text the DESTRUCTIVE and SAFE patterns read: one space between
+ * words. A word that holds whitespace, quoted or escaped, is one argument and
+ * never a token sequence, so it is blanked: `git commit -m 'git reset --hard'`
+ * and `git\ clean\ -n` match nothing.
+ */
+function patternText(words: ShellWord[]): string {
+  return words
+    .map((word) => (/\s/.test(word.text) ? "''" : word.text))
+    .join(" ");
+}
+
+const TEMP_ROOTS = ["/tmp/", "/var/tmp/"];
+
+/**
+ * The operand names a path in a temp root, and rm cannot reach outside it
+ * through a symlink. rm does not follow the entry it removes, but it follows
+ * every directory above that entry, and the entry too when a trailing slash
+ * is written. Each of those must be a real directory, a missing one, or a
+ * link whose real path keeps the entry strictly below a temp root (task
+ * 0faacc4e). A line that runs `ln` can make the link before rm runs, so
+ * there only one entry directly in the temp root qualifies (task a447b095
+ * kept every deeper path out for that reason).
+ *
+ * An expansion (`$x`), an empty part, `.` and `..` never qualify. A glob may
+ * stand only in the entry that rm does not follow, and not with a leading
+ * dot, where it could match `..`. bash expands an unquoted brace before rm
+ * runs, so each word it yields must qualify.
+ */
+function isTempOperand(word: ShellWord, runsLn: boolean): boolean {
+  // raw equal to text: no quote and no escape.
+  if (word.raw === word.text && !/[$`]/.test(word.text)) {
+    const words = expandBraces(word.text);
+    if (words === null) return false;
+    if (words.length > 1 || words[0] !== word.text)
+      return words.every((text) => isTempPath(text, runsLn));
+  }
+  return isTempPath(word.text, runsLn);
+}
+
+function isTempPath(text: string, runsLn: boolean): boolean {
+  const root = TEMP_ROOTS.find((r) => text.startsWith(r));
+  if (!root) return false;
+  const rest = text.slice(root.length);
+  const trailingSlash = rest.endsWith("/");
+  const parts = (trailingSlash ? rest.slice(0, -1) : rest).split("/");
+  if (parts.some((p) => !p || p === "." || p === ".." || /[$`{}]/.test(p)))
+    return false;
+  const followed = trailingSlash ? parts : parts.slice(0, -1);
+  if (followed.some((p) => /[*?[]/.test(p))) return false;
+  if (!trailingSlash && /^\.[^/]*[*?[]/.test(parts[parts.length - 1]))
+    return false;
+  if (followed.length === 0) return true;
+  if (runsLn) return false;
+  const reached = followedDirectory(root, followed);
+  if (reached === null) return false;
+  if (reached === true) return true;
+  const entry = trailingSlash ? reached : `${reached}/${parts.at(-1)}`;
+  return TEMP_ROOTS.some((temp) => {
+    let real: string;
+    try {
+      real = realpathSync(temp);
+    } catch {
+      return false;
+    }
+    return entry.startsWith(`${real}/`);
+  });
+}
+
+/**
+ * Walks the followed directories down from the temp root. true: each is a
+ * real directory or missing (only ENOENT counts as missing, and then the
+ * rest is missing too). A string: a link stands on the way, and this is the
+ * real path the walk reaches, missing parts appended. null: something else,
+ * or any other error; a link that leads nowhere fails closed.
+ */
+function followedDirectory(
+  root: string,
+  parts: string[],
+): string | true | null {
+  let path = root.slice(0, -1);
+  let linked = false;
+  let missing: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    path += `/${parts[i]}`;
+    try {
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) linked = true;
+      else if (!stat.isDirectory()) return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+      path = path.slice(0, path.length - parts[i].length - 1);
+      missing = parts.slice(i);
+      break;
+    }
+  }
+  if (!linked) return true;
+  try {
+    const real = realpathSync(path);
+    if (!lstatSync(real).isDirectory()) return null;
+    return [real, ...missing].join("/");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A root or home path, as the root-or-home reason means it: absolute or
+ * `~`-relative, and not inside a temp root once normalized.
+ */
+function isRootOrHomeOperand(word: ShellWord): boolean {
+  if (!/^[/~]/.test(word.text)) return false;
+  const normal = normalize(word.text);
+  return !TEMP_ROOTS.some((root) => normal.startsWith(root));
+}
+
+/**
+ * The operands of every `rm` in the words. Empty when the words name no rm;
+ * null when a word names rm but the parser resolves no rm command, so a
+ * caller fails closed.
+ */
+function rmOperands(words: ShellWord[]): ShellWord[] | null {
+  const rms = commandCandidates(words.filter((w) => !w.redirect)).filter(
+    (cmd) => cmd.name === "rm",
+  );
+  if (rms.length === 0)
+    return words.some((w) => w.text.replace(/^.*\//, "") === "rm") ? null : [];
+  return rms.flatMap(({ args }) => {
+    let optionsEnded = false;
+    return args.filter((arg) => {
+      if (!optionsEnded && arg.text === "--") {
+        optionsEnded = true;
+        return false;
+      }
+      return optionsEnded || !arg.text.startsWith("-");
+    });
+  });
+}
+
+/** git(1) options before the subcommand that take the next word as a value. */
+const GIT_GLOBAL_VALUE_OPTIONS = [
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+  "--attr-source",
+  "--super-prefix",
+];
+
+/**
+ * The words with the global options of the git that runs removed, so
+ * `git -C dir reset --hard` reads as `git reset --hard` for the git patterns
+ * and SAFE exceptions. Only git in command position (past wrappers) counts,
+ * and the scan stops at its subcommand: an operand named `git` starts
+ * nothing. Any other option before the subcommand (`--no-pager`,
+ * `--git-dir=x`, an unknown one) goes alone: git refuses an option it does
+ * not know, so dropping it can only add a match.
+ */
+function withoutGitGlobalOptions(words: ShellWord[]): ShellWord[] {
+  const dropped = new Set<number>();
+  for (const cmd of commandCandidates(words)) {
+    if (cmd.name !== "git") continue;
+    let i = words.length - cmd.args.length;
+    while (i < words.length && words[i].text.startsWith("-")) {
+      dropped.add(i);
+      if (GIT_GLOBAL_VALUE_OPTIONS.includes(words[i].text)) dropped.add(++i);
+      i++;
+    }
+  }
+  return words.filter((_, i) => !dropped.has(i));
+}
+
+/**
+ * The denial reason for one command, or null when it is safe or neutral. A
+ * SAFE pattern wins over a DESTRUCTIVE one, but for rm only when every rm
+ * operand is a temp operand: the temp SAFE patterns match one operand, so
+ * without that `rm -rf /tmp/a ./src` would pass as safe.
+ */
+function destructiveReason(words: ShellWord[], runsLn: boolean): string | null {
+  const plain = withoutGitGlobalOptions(words.filter((word) => !word.redirect));
+  const text = normalizeAbsolutePaths(patternText(plain));
+  const operands = rmOperands(words);
+  // SAFE reads only the command that runs (past wrappers), from its name on.
+  const runs = commandCandidates(plain)[0];
+  const safeText = runs
+    ? patternText([{ text: runs.name, quoted: false }, ...runs.args])
+    : "";
+  // A word that names rm with no rm the parser resolves fails closed.
+  if (
+    SAFE_PATTERNS.some((pattern) => pattern.test(safeText)) &&
+    operands !== null &&
+    operands.length === 0
+  )
+    return null;
+  // rm has no option that takes a separate value, so its flags do not change
+  // what it removes; xargs adds operands the line does not show.
+  if (
+    runs?.name === "rm" &&
+    !runByXargs(plain, runs) &&
+    operands !== null &&
+    operands.length > 0 &&
+    operands.every((word) => isTempOperand(word, runsLn))
+  )
+    return null;
+  for (const [pattern, reason] of DESTRUCTIVE_PATTERNS) {
+    if (!pattern.test(text)) continue;
+    // `rm -rf /tmp/a ./src` is not a root or home deletion.
+    if (
+      pattern === RM_ROOT_OR_HOME &&
+      operands !== null &&
+      !operands.some(isRootOrHomeOperand)
+    )
+      continue;
+    // A relative path is refused on purpose (task b5194917): the shell can
+    // move between the check and the run.
+    return operands?.some(isRelativeOperand)
+      ? `${reason} To remove your scratch in /tmp, write its absolute path, ` +
+          `for example \`rm -rf /tmp/<folder>\`.`
+      : reason;
+  }
+  return null;
+}
+
+/** xargs stands before the command in the wrapper chain. */
+function runByXargs(words: ShellWord[], cmd: EffectiveCommand): boolean {
+  return words
+    .slice(0, words.length - cmd.args.length - 1)
+    .some((word) => word.text.replace(/^.*\//, "") === "xargs");
+}
+
+function isRelativeOperand(word: ShellWord): boolean {
+  return !/^[/~$`]/.test(word.text);
+}
+
+function checkWritePaths(
+  toolName: string,
+  filePaths: string[],
+  cwd: unknown,
+  units: OfficeUnits,
+): PolicyDecision {
+  for (const filePath of filePaths) {
+    const resolved = resolvePath(filePath, cwd);
+    if (resolved === null) {
+      if (isProtectedRelativeCandidate(filePath)) {
+        return denyMissingCwd(toolName, filePath);
+      }
+      continue;
+    }
+    if (isAtOrBelowStateRoot(resolved)) {
+      return deny(
+        `BLOCKED by Isomux safety hooks\n\n` +
+          `Reason: Writing to ~/.isomux/ is not allowed. This directory is managed by the Isomux server. ` +
+          `Do not write there another way, such as through a shell command or a script.\n\n` +
+          `${toolName} target: ${filePath}\n\n` +
+          `If this operation is truly needed, ask the member for explicit ` +
+          `permission and have them run the command manually.`,
+      );
+    }
+    const systemd = protectedSystemdWrite(resolved, units);
+    if (systemd !== null)
+      return deny(
+        `BLOCKED by Isomux safety hooks\n\n` +
+          `Reason: ${protectedSystemdReason(systemd)}\n\n` +
+          `${toolName} target: ${filePath}\n\n` +
+          `If this change is truly needed, ask the member to make it.`,
+      );
+  }
+
+  return allow();
+}
+
+function checkWriteEditSafety(
+  toolName: string,
+  toolInput: unknown,
+  cwd: unknown,
+  units: OfficeUnits,
+): PolicyDecision {
+  const filePaths = collectToolPaths(toolName, toolInput);
+  if (filePaths === null)
+    return denyUnverifiablePath(toolName, "the protected ~/.isomux/ directory");
+  return checkWritePaths(toolName, filePaths, cwd, units);
+}
+
+function checkPatchSafety(
+  toolName: string,
+  patch: unknown,
+  cwd: unknown,
+  units: OfficeUnits,
+): PolicyDecision {
+  const filePaths = extractApplyPatchPaths(patch);
+  if (filePaths === null)
+    return denyUnverifiablePath(toolName, "the protected ~/.isomux/ directory");
+  return checkWritePaths(toolName, filePaths, cwd, units);
+}
+
+function checkSensitiveFileRead(
+  toolName: string,
+  toolInput: unknown,
+  cwd: unknown,
+  codexHome: string | null | undefined,
+): PolicyDecision {
+  const filePaths = collectToolPaths(toolName, toolInput);
+  if (filePaths === null)
+    return denyUnverifiablePath(
+      toolName,
+      "the sensitive-file rules (.env, private keys, credentials)",
+    );
+
+  for (const filePath of filePaths) {
+    if (isSensitiveFile(filePath, cwd, codexHome))
+      return denySecretRead(filePath, toolName);
+    if (namesForeignEnviron(filePath, cwd))
+      return denyEnvironRead(filePath, toolName);
+  }
+
+  // A search tool reads every file below its root, which is the working
+  // directory when no path is given.
+  if (toolName.toLowerCase() === "grep") {
+    const record = toolInput as Record<string, unknown>;
+    const root =
+      typeof record.path === "string" && record.path ? record.path : ".";
+    const glob = typeof record.glob === "string" ? record.glob : "";
+    const excluded = glob.startsWith("!") && glob.includes("secrets");
+    if (!excluded && searchReachesSecretStore(root, cwd))
+      return denyStoreSearch(root, toolName);
+    if (searchReachesProc(root, cwd)) return denyProcSearch(root, toolName);
+  }
+
+  return allow();
+}
+
+// Provider-neutral routing. Adapters translate engine tool names to these
+// action kinds; the core owns which policy checks each kind runs.
+export function evaluateProposedAction(
+  action: ProposedAction,
+  context: PolicyContext = {},
+): PolicyDecision {
+  if (context.confine) {
+    const confined = checkConfinedAction(action, context.confine);
+    if (confined.decision === "deny") return confined;
+  }
+  const shell = agentShell(context);
+  switch (action.kind) {
+    case "shell":
+      return checkBashSafety(
+        action.command,
+        context.cwd,
+        context.codexHome,
+        shell,
+      );
+    case "read-files":
+      return checkSensitiveFileRead(
+        action.toolName,
+        action.input,
+        context.cwd,
+        context.codexHome,
+      );
+    case "write-files":
+      return checkWriteEditSafety(
+        action.toolName,
+        action.input,
+        context.cwd,
+        shell.units,
+      );
+    case "read-and-write-files": {
+      const writeDecision = checkWriteEditSafety(
+        action.toolName,
+        action.input,
+        context.cwd,
+        shell.units,
+      );
+      return writeDecision.decision === "deny"
+        ? writeDecision
+        : checkSensitiveFileRead(
+            action.toolName,
+            action.input,
+            context.cwd,
+            context.codexHome,
+          );
+    }
+    case "patch-files":
+      return checkPatchSafety(
+        action.toolName,
+        action.patch,
+        context.cwd,
+        shell.units,
+      );
+    case "uncovered-tool":
+      return allow();
+  }
+}
