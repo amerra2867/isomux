@@ -231,7 +231,7 @@ export interface FakeOptions {
   hold?: Partial<Record<Route, "always" | "first" | "later">>;
   // How GET /api/info answers. A frozen server accepts the connection and
   // never answers; a killed one that is not reaped yet refuses it.
-  health?: "healthy" | "silent" | "refused";
+  health?: "healthy" | "silent" | "refused" | "busy";
   // Turns played in order, one per prompt.
   turns?: FakeTurn[];
   // Each prompt's input stays a pending inbox row after its answer, with its
@@ -925,6 +925,13 @@ export function fakeOpenCode(options: FakeOptions = {}) {
     if (matched.route === "info") {
       const health = options.health ?? "healthy";
       if (health === "silent")
+        return hold("info", init, async () =>
+          json({ version: OPENCODE_CLI_VERSION }),
+        );
+      // A busy server answers late: the first health request misses its
+      // deadline, the next one finds it free. The count already holds this
+      // request, so the first one is the one that is held.
+      if (health === "busy" && (counts.get("info") ?? 0) <= 1)
         return hold("info", init, async () =>
           json({ version: OPENCODE_CLI_VERSION }),
         );

@@ -1341,6 +1341,88 @@ it("moves a turn whose stream breaks when its engine was replaced to a new strea
   expect(turn.fake.prompts(), "the prompt is never sent again").toBe(1);
 });
 
+// The engine a turn's stream went silent on did not answer at all: the
+// office marks it and replaces it. The turn's work is not lost - the
+// session lives on and the engine that answers next can serve it - so the
+// turn waits for that replacement and goes on there, as it does from a
+// silence. Before, the turn died here with "The OpenCode server stopped
+// responding during this turn" and the member lost the work.
+it("goes on when the office replaces the engine a turn's stream went silent on", async () => {
+  const answer = "msg_answer";
+  let wedged = true;
+  const turn = driven({
+    lease: {
+      // The office replaced the engine: the new one answers.
+      awaitReplacement: async () => {
+        wedged = false;
+        return true;
+      },
+    },
+    fake: {
+      // The engine answers late while it is wedged.
+      health: "busy",
+      override: (route, { init }) => {
+        // The wedged engine does not answer the session read at all, so the
+        // recovery bound passes.
+        if (route !== "session.get" || !wedged) return undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      },
+      active: () => ({ [FAKE_SESSION]: { type: "running" } }),
+      messages: () => [
+        messageItems.user("msg_earlier", "hi", 1),
+        messageItems.assistant("msg_earlier_answer", [
+          { type: "text", text: "Earlier" },
+        ]),
+        messageItems.idle("msg_earlier_idle", "succeeded"),
+        messageItems.user(INPUT_1, "go", 1_001),
+        messageItems.assistant(
+          answer,
+          [{ type: "text", text: "Hello there" }],
+          {
+            created: 1_002,
+            finished: false,
+          },
+        ),
+      ],
+    },
+  });
+  await turn.sendDelivered();
+  turn.fake.emit(f.stepStarted(answer), f.textDelta(answer, "Hello"));
+  // The frame is on the stream before the deadline is missed: a frame re-arms
+  // it.
+  await settleUntil(() => turn.texts.length > 0);
+  await missStreamDeadline(turn);
+  // The health probe times out: the engine does not answer it.
+  turn.clock.advance(PROBE_MS);
+  await settleUntil(() => turn.fake.count("event") === 2);
+  // The recovery bound passes: the engine answers neither the session nor
+  // the messages, so the office marks it and replaces it.
+  turn.clock.advance(DEADLINE_MS);
+  await settleUntil(() => turn.fake.count("event") === 3);
+  expect(turn.fake.count("event"), "a third subscription").toBe(3);
+  expect(turn.completions, "the turn goes on").toEqual([]);
+  expect(turn.errors, "no failure is reported").toEqual([]);
+  expect(turn.lease.marked, "the engine is marked for replacement").toEqual([
+    { pid: 4242, afterPrompt: true },
+  ]);
+  turn.fake.emit(
+    f.textDelta(answer, ", done"),
+    f.textEnded(answer, "Hello there, done"),
+    f.stepEnded(answer),
+    f.succeeded(),
+  );
+  await settleUntil(() => turn.completions.length > 0);
+  expect(turn.completions).toMatchObject([{ status: "completed" }]);
+  expect(turn.texts).toEqual(["Hello there, done"]);
+  expect(turn.fake.prompts(), "the prompt is never sent again").toBe(1);
+});
+
 it("shows a request the turn's session asked while its stream was silent, once", async () => {
   const asked = f.asked("per_in_silence", "pwd");
   const turn = driven({

@@ -2874,6 +2874,51 @@ export class OpenCodeTransport {
         "",
       );
     };
+    // The server did not answer inside the recovery bound: the office marks
+    // it and replaces it. The turn's work is not lost - the session lives on
+    // and the engine that answers next can serve it - so the turn waits for
+    // that replacement and goes on there, as a silent stream does. When no
+    // replacement comes, the engine is simply gone and the turn fails.
+    let replacementWaited = false;
+    const waitForReplacement = (): void => {
+      if (replacementWaited) {
+        // A second time: the replacement did not bring the turn back.
+        reportSilence("marked");
+        fail(
+          new OpenCodeTurnFailure(OPENCODE_SERVER_UNRESPONSIVE_FAILURE, {
+            cause: new Error(),
+          }),
+          "",
+        );
+        return;
+      }
+      replacementWaited = true;
+      lease.markUnresponsive(serverPid, this.promptSent);
+      void lease.awaitReplacement(serverPid).then((replaced) => {
+        if (!replaced || signal.aborted || settled) {
+          reportSilence("marked");
+          fail(
+            new OpenCodeTurnFailure(OPENCODE_SERVER_UNRESPONSIVE_FAILURE, {
+              cause: new Error(),
+            }),
+            "",
+          );
+          return;
+        }
+        // The engine that answers now has the session: the turn goes on
+        // there. The recovery reports the silence's outcome.
+        void recover().catch(() => {
+          if (signal.aborted || settled) return;
+          reportSilence("error");
+          fail(
+            new OpenCodeTurnFailure(OPENCODE_SERVER_UNRESPONSIVE_FAILURE, {
+              cause: new Error(),
+            }),
+            "",
+          );
+        });
+      });
+    };
     // The server answers, so only this turn fails. The turn's end stops its
     // session (send).
     const failAlone = (): void => {
@@ -2949,7 +2994,12 @@ export class OpenCodeTransport {
         if (signal.aborted || settled) return;
         // A server that answered health is kept: its folder may be stuck
         // while other folders' turns run on it.
-        if (expired && probe === "silent") unresponsive();
+        //
+        // A server that did not answer at all is marked and replaced. The
+        // turn's work is not lost: the session lives on and the engine that
+        // answers next can serve it, so the turn waits for that replacement
+        // and goes on there.
+        if (expired && probe === "silent") waitForReplacement();
         else failAlone();
         return;
       } finally {
