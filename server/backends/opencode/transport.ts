@@ -2771,7 +2771,30 @@ export class OpenCodeTransport {
           }
           deliver({ value: null });
         } catch (error) {
-          if (id === connection) deliver({ error });
+          if (id !== connection) return;
+          // The stream broke. The office may have replaced the engine under
+          // this turn: it stops the old engine, whose socket then resets, and
+          // a new one answers on another port. The session lives on, so the
+          // turn waits for the replacement and goes on on it, as it does from
+          // a silence.
+          void lease
+            .awaitReplacement(serverPid)
+            .then((replaced) => {
+              if (id !== connection) return;
+              if (!replaced) {
+                deliver({ error });
+                return;
+              }
+              return recover().catch(() => {
+                if (!signal.aborted && !settled)
+                  fail(
+                    new OpenCodeTurnFailure(OPENCODE_EVENT_STREAM_LOST_FAILURE, {
+                      cause: error,
+                    }),
+                    "",
+                  );
+              });
+            });
         }
       })();
     };

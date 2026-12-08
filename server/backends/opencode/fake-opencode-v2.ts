@@ -1039,6 +1039,9 @@ export interface FakeLeaseOptions {
   // besides Isomux's a limited server may load. Default: none.
   configDir?: string | null;
   serverStopped?: () => boolean;
+  // The office replaced the engine this lease holds: the wait resolves
+  // true. Default: no replacement came.
+  awaitReplacement?: (pid: number) => Promise<boolean>;
   recoveryBlocked?: boolean;
   onBeginTurn?: () => void;
   // beginTurn waits for this, as a replacement that starts a new server does.
@@ -1111,6 +1114,8 @@ export function fakeSupervisor(options: FakeLeaseOptions = {}) {
           turnsEnded++;
         },
         serverStopped: () => options.serverStopped?.() ?? false,
+        awaitReplacement: async (pid: number) =>
+          (await options.awaitReplacement?.(pid)) ?? false,
         markUnresponsive: (pid: number, afterPrompt: boolean) =>
           marked.push({ pid, afterPrompt }),
         release: () => {
