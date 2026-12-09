@@ -2661,6 +2661,16 @@ export class OpenCodeTransport {
     };
     let buffer = opened?.buffer ?? "";
     let deadline: unknown;
+    // A stream that DIES without a replacement (a transient socket reset, or
+    // a clean EOF on a live engine) is evidence about the connection, not the
+    // turn: probe and re-establish through recover(), like a 45s silence
+    // would. A drop WITH a replacement keeps the awaitReplacement path in the
+    // pump below. The budget is per turn and bounded, so a flapping link
+    // cannot loop; the silence path keeps its own recoverable-guard
+    // (recoveries/connectionChunks).
+    let streamDrops = 0;
+    const STREAM_DROP_BUDGET = 2;
+    const STREAM_DROP_BACKOFF_MS = [1_000, 3_000];
     const armDeadline = (): void => {
       this.deadlineScheduler.clearTimeout(deadline);
       if (signal.aborted || settled) return;
@@ -2954,7 +2964,7 @@ export class OpenCodeTransport {
     // up on what the silent one missed, or fails alone. T2: /api/event
     // replays nothing, so the catch-up comes from the session's state.
     let recoveries = 0;
-    const recover = async (): Promise<void> => {
+    const recoverOnce = async (): Promise<void> => {
       // The first stream may be recovered even when it got nothing after its
       // connect frame. A later one must have delivered a heartbeat or a
       // frame, so a folder whose streams connect and go silent does not loop.
@@ -3068,6 +3078,53 @@ export class OpenCodeTransport {
       pump(next.body.getReader());
       armDeadline();
     };
+    // One recovery at a time: the 45s deadline timer, a replacement wake and
+    // a stream drop can all ask. A second caller awaits the same run instead
+    // of starting a duplicate probe-and-resubscribe on a connection that may
+    // already be healthy again.
+    let recoveryInFlight: Promise<void> | null = null;
+    const recover = async (): Promise<void> => {
+      if (recoveryInFlight) return recoveryInFlight;
+      const run = recoverOnce().finally(() => {
+        recoveryInFlight = null;
+      });
+      recoveryInFlight = run;
+      return run;
+    };
+    // A drop is worth re-establishing only when the turn has an answer to
+    // catch up on: OpenCode confirmed the input (its delivered frame named
+    // the turn), and the stream said something. A stream that died while the
+    // prompt was still in flight, or one that never delivered a byte, takes
+    // the fast failure: a replay would carry nothing.
+    const dropRecoverable = (): boolean =>
+      turn.id !== null && connectionChunks > 0;
+    // A stream that died with no replacement (the pump's awaitReplacement
+    // resolved false, or the body ended cleanly) asks for the same treatment
+    // a silence gets: probe, re-subscribe, replay. Returns false when the
+    // turn must take today's failure path: the budget is spent, the server
+    // is gone, or the turn settled meanwhile.
+    const recoverFromDrop = async (
+      dropConnection: number,
+    ): Promise<boolean> => {
+      if (settled || signal.aborted) return false;
+      if (streamDrops >= STREAM_DROP_BUDGET) return false;
+      // The dead stream's silence deadline is noise now: it must not fire
+      // behind the backoff and re-run a recovery beside the drop's own.
+      this.deadlineScheduler.clearTimeout(deadline);
+      streamDrops++;
+      const backoffMs = STREAM_DROP_BACKOFF_MS[streamDrops - 1] ?? 3_000;
+      await new Promise<void>((resolve) =>
+        this.deadlineScheduler.setTimeout(resolve, backoffMs),
+      );
+      if (settled || signal.aborted) return false;
+      // A recovery the deadline or a replacement started meanwhile: wait it
+      // out, then decide.
+      if (recoveryInFlight) await recoveryInFlight.catch(() => undefined);
+      if (settled || signal.aborted) return false;
+      if (connection !== dropConnection) return true;
+      await recover();
+      return !settled && !signal.aborted;
+    };
     armDeadline();
     pump(reader);
     // A handed-over stream's frames that are already read.
@@ -3078,6 +3135,21 @@ export class OpenCodeTransport {
       const read = pending.shift();
       if (read) deliver(read);
       return promise;
+    };
+    // nextChunk rejects when the stream dies under it; wrap it so the loop
+    // can branch on the outcome without a try/catch hiding the value variant
+    // from the checker.
+    type ChunkOutcome =
+      | { ok: true; read: Extract<Read, { value: Uint8Array | null }> }
+      | { ok: false; error: unknown };
+    const awaitChunk = async (): Promise<ChunkOutcome> => {
+      try {
+        const attempt = await nextChunk();
+        if ("value" in attempt) return { ok: true, read: attempt };
+        return { ok: false, error: attempt.error };
+      } catch (error) {
+        return { ok: false, error };
+      }
     };
     // An end of this turn's busy period, mapped to the turn's end.
     const terminal = async (frame: Record<string, unknown>): Promise<void> => {
@@ -3212,8 +3284,36 @@ export class OpenCodeTransport {
     void (async () => {
       try {
         while (!signal.aborted) {
-          const read = await nextChunk();
-          if (!("value" in read) || read.value === null) break;
+          const outcome = await awaitChunk();
+          if (!outcome.ok) {
+            // The pump delivered a stream error with no replacement: the
+            // connection died under us (transient socket reset). That is
+            // evidence about the stream, not the turn: re-establish like a
+            // silence would, within the drop budget; rethrow into today's
+            // failure path only when the budget is spent or recovery
+            // settled the turn. A server that no longer answers is today's
+            // stopped-server failure, not a drop worth budget.
+            if (
+              dropRecoverable() &&
+              !(await this.serverGone(lease, serverPid)) &&
+              (await recoverFromDrop(connection))
+            )
+              continue;
+            throw outcome.error;
+          }
+          const read = outcome.read;
+          if (read.value === null) {
+            // A clean end of the body before settlement: the engine can end
+            // the response without ending the turn, and the session read in
+            // recover() tells the two apart. Same treatment as a reset.
+            if (
+              dropRecoverable() &&
+              !(await this.serverGone(lease, serverPid)) &&
+              (await recoverFromDrop(connection))
+            )
+              continue;
+            break;
+          }
           if (read.fresh) {
             buffer = "";
             decoder = new TextDecoder();
