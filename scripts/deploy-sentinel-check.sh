@@ -78,7 +78,9 @@ refs_holding() {
     echo "$refs"
     return
   fi
-  if git reflog --all 2>/dev/null | grep -qF "$sha"; then
+  # Not `grep -q`: with pipefail, grep's early exit SIGPIPEs the writer
+  # (scripts/shell-pipe-grep.test.ts forbids it).
+  if git reflog --all 2>/dev/null | grep -F "$sha" >/dev/null; then
     echo "the reflog only (no ref holds it)"
     return
   fi
